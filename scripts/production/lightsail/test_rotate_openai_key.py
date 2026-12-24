@@ -24,11 +24,17 @@ IDS = {name: str(i) * 64 for i, name in enumerate(remote.SERVICES, 1)}
 CHANGED = dict(IDS, guard="a" * 64)
 IMAGE = b"sha256:" + b"a" * 64
 IMAGE_REF = "123456789012.dkr.ecr.ca-central-1.amazonaws.com/quizforge-api@sha256:" + "f" * 64
+GUARD_ENV = {"PGHOST": "db.quizforge.internal", "PGUSER": "quizforge_generation",
+             "PGDATABASE": "quizforge", "AWS_EC2_METADATA_DISABLED": "true"}
+GUARD_CMD = ["python", "generation_guard.py"]
+GUARD_ENV_BYTES = "\n".join(name + "=" + value for name, value in GUARD_ENV.items()).encode()
 GUARD_VOLUMES = ["/etc/quizforge/db-ca.pem:/run/quizforge/db-ca.pem:ro",
                  "/opt/quizforge/pricing-hotfix/generation_costs.py:/app/generation_costs.py:ro"]
 RELEASE = (Path("/opt/quizforge/releases") / ("a" * 40),
-           json.dumps({"services": {"guard": {"image": IMAGE_REF, "volumes": GUARD_VOLUMES}}}).encode())
+           json.dumps({"services": {"guard": {"image": IMAGE_REF, "volumes": GUARD_VOLUMES,
+                                             "command": GUARD_CMD, "environment": GUARD_ENV}}}).encode())
 REAL_RECREATE = remote.recreate
+REAL_VERIFY_GUARD_CONFIG = remote.verify_guard_config
 
 
 class EnvTests(unittest.TestCase):
@@ -148,6 +154,12 @@ class GuardConfigTests(unittest.TestCase):
                         raw = configured_id
                     elif "{{json .Mounts}}" in args:
                         raw = json.dumps(live_mounts).encode()
+                    elif "{{json .Config.Cmd}}" in args:
+                        raw = json.dumps(GUARD_CMD).encode()
+                    elif args[:2] == ("docker", "exec"):
+                        self.assertEqual(kwargs["data"], GUARD_ENV_BYTES)
+                        self.assertIn(remote.MATCH_ENV, args)
+                        raw = b""
                     else:
                         self.fail("Unexpected command")
                     return types.SimpleNamespace(stdout=raw)
@@ -157,7 +169,7 @@ class GuardConfigTests(unittest.TestCase):
                     else:
                         with self.assertRaises(remote.Refused):
                             remote.verify_guard_config(RELEASE, IDS["guard"], IMAGE)
-                self.assertTrue(all(cmd[0:2] in (("docker", "inspect"), ("docker", "image")) for cmd in commands))
+                self.assertTrue(all(cmd[0:2] in (("docker", "inspect"), ("docker", "image"), ("docker", "exec")) for cmd in commands))
 
 
 class TransactionTests(unittest.TestCase):
@@ -210,6 +222,30 @@ class TransactionTests(unittest.TestCase):
         self.auth.assert_not_called()
         self.atomic.assert_not_called()
         self.recreate.assert_not_called()
+
+    def test_stale_command_or_explicit_env_refuses_before_auth_or_mutation(self):
+        # Exercise the actual guard config check through the transaction,
+        # with only Docker inspection and the private stdin probe mocked.
+        self.guard_config.side_effect = REAL_VERIFY_GUARD_CONFIG
+        for command, env_mismatch in ((["python", "other.py"], False), (GUARD_CMD, True)):
+            self.match.reset_mock()
+            self.match.side_effect = remote.Refused() if env_mismatch else None
+            def run(*args, **kwargs):
+                if "{{.Config.Image}}" in args:
+                    return types.SimpleNamespace(stdout=IMAGE_REF.encode())
+                if "{{json .Config.Cmd}}" in args:
+                    return types.SimpleNamespace(stdout=json.dumps(command).encode())
+                self.fail("Unexpected Docker command")
+            with self.subTest(command=command, env_mismatch=env_mismatch):
+                with patch.object(remote, "run", side_effect=run), self.assertRaises(remote.Refused):
+                    remote.transaction(NEW)
+                if env_mismatch:
+                    self.match.assert_called_once_with(IDS["guard"], GUARD_ENV_BYTES)
+                else:
+                    self.match.assert_not_called()
+                self.auth.assert_not_called()
+                self.atomic.assert_not_called()
+                self.recreate.assert_not_called()
 
     def test_stale_unrelated_env_refuses_before_auth_or_mutation(self):
         self.match.side_effect = remote.Refused()

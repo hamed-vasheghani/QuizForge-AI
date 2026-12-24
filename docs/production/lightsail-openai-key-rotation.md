@@ -18,7 +18,10 @@ or database policy, and does not run a paid canary.
    never the workflow input, an issue, a commit, or chat. Existing
    `OPENAI_API_KEY` secrets used by other workflows are not modified.
 3. Ensure nobody is performing concurrent production maintenance (including
-   manual SSH, release promotion, backup/recovery, and activation). Verify the
+   manual SSH, release promotion, backup/recovery, and activation). Choose a
+   quiet period when nobody is actively generating a quiz: a guard restart can
+   interrupt a request and leave its conservative cost reservation charged to
+   the local budget. There is no automatic request drain or policy change. Verify the
    normal exact Lightsail firewall baseline: HTTP/HTTPS inbound, SSH only from
    the existing configured admin IPv4 CIDR. If browser-based SSH was enabled
    for troubleshooting, disable only that additional browser access; retain
@@ -28,7 +31,8 @@ or database policy, and does not run a paid canary.
    Launch once. The secret is read from the dedicated repository secret.
 5. Inspect the run. Success requires verified provider model metadata access,
    the expected credential and existing raw env assignments loaded by the
-   recreated guard, unchanged pinned image and read-only binds, the loopback
+   recreated guard, unchanged pinned image, command, explicit environment,
+   and read-only binds, the loopback
    gateway reachable, all peer containers unchanged, the service still active,
    and the exact firewall baseline restored. The workflow never prints a key,
    database secret, provider response body or host details. It may briefly
@@ -45,9 +49,10 @@ or database policy, and does not run a paid canary.
   provider/network verification failures also leave the old credential intact.
 - Preflight refusal means an unexpected host, release, env format, image,
   read-only bind mount, or runtime contract. The currently running guard must
-  already match the deployed compose image, binds (including any pricing
-  hotfix), and all original env assignments. Diagnose rather than weakening that check. This does not use an
-  old one-time AI activation workflow.
+  already match the deployed compose image, command, explicit environment,
+  binds (including any pricing hotfix), and all original env assignments.
+  Diagnose rather than weakening that check. This does not use an old
+  one-time AI activation workflow.
 - A verified rollback restores the previous root-only env file and recreates
   the guard. This does not make the old credential valid if already revoked.
 - On uncertain state, timeout, cancellation, restoration failure, or

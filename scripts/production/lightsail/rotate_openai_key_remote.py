@@ -167,6 +167,7 @@ def release_snapshot() -> tuple[Path, bytes]:
             and "OPENAI_API_KEY" not in guard["environment"]
             and guard["network_mode"] == "service:api"
             and guard["command"] == ["python", "generation_guard.py"]
+            and "entrypoint" not in guard and "working_dir" not in guard
             and guard["environment"]["PGUSER"] == "quizforge_generation"
             and IMAGE_RE.fullmatch(guard["image"]) is not None
             and api["environment"]["OPENAI_API_KEY"] == "production-budget-guard"
@@ -222,6 +223,21 @@ def verify_guard_config(snapshot, cid: str, expected_image: bytes) -> None:
               capture=True).stdout.strip()
     require(raw == image.encode("ascii"))
     require(image_id(cid) == expected_image and configured_image_id(snapshot) == expected_image)
+
+    # Do not activate any stale command or explicit environment assignments
+    # when Compose recreates the container. Compare env values in the guard
+    # process via stdin, not by printing or capturing its full Config.Env.
+    raw = run("docker", "inspect", "--format", "{{json .Config.Cmd}}", cid,
+              capture=True).stdout
+    require(json.loads(raw) == guard["command"])
+    environment = guard["environment"]
+    require(isinstance(environment, dict) and bool(environment))
+    require(all(isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                and isinstance(value, str) and not any(c in value for c in ("\n", "\r", "\0"))
+                for name, value in environment.items()))
+    raw_env = "\n".join(name + "=" + value for name, value in environment.items()).encode("utf-8")
+    require(len(raw_env) <= 65536)
+    matches(cid, raw_env)
 
     # The production guard uses absolute read-only bind mounts. This includes
     # the live pricing hotfix, when present. Refuse a stale compose bind spec
