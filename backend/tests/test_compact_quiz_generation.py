@@ -9,6 +9,7 @@ from openai import AsyncOpenAI
 import pytest
 
 import quiz_service as service
+from observability import _safe_log_fields
 from test_document_retrieval import _multiple_choice_quiz
 from test_quiz_validation import make_concept_question
 
@@ -60,17 +61,21 @@ def fixtures(mode):
     return service.Quiz(title='Synthetic quiz', questions=questions)
 
 
-def generate(monkeypatch, outputs, mode, on_model_call=None):
+def generate(monkeypatch, outputs, mode, on_model_call=None, *, question_count=5, difficulty="medium", focus_types=""):
     requests = []
     async def scenario():
         def handler(request):
             requests.append(json.loads(request.content))
             payload = outputs[min(len(requests) - 1, len(outputs) - 1)]
-            return httpx.Response(200, json={'id': 'resp_synthetic', 'object': 'response', 'created_at': 0,
+            overrides = {}
+            if isinstance(payload, tuple):
+                payload, overrides = payload
+            envelope = {'id': 'resp_synthetic', 'object': 'response', 'created_at': 0,
                 'status': 'completed', 'model': 'gpt-5.6-luna', 'parallel_tool_calls': False,
                 'tool_choice': 'auto', 'tools': [], 'output': [{'id': 'msg_synthetic', 'type': 'message',
                 'role': 'assistant', 'status': 'completed', 'content': [{'type': 'output_text',
-                'text': json.dumps(payload), 'annotations': []}]}]})
+                'text': payload if isinstance(payload, str) else json.dumps(payload), 'annotations': []}]}]}
+            return httpx.Response(200, json=envelope | overrides)
         async with AsyncOpenAI(api_key='synthetic', base_url='https://synthetic.invalid/v1', max_retries=0,
                               http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as client:
             async def get_client(_): return client
@@ -78,8 +83,8 @@ def generate(monkeypatch, outputs, mode, on_model_call=None):
             monkeypatch.setattr(service, 'get_openai_client', get_client)
             result = await service.generate_quiz_from_pages(pages=[{'page_number': 7,
                 'text': 'Photosynthesis stores chemical energy. TCP provides reliable delivery. The mass is 2 g. ' * 20}],
-                question_count=5, difficulty='medium', question_type=mode,
-                on_model_call=on_model_call)
+                question_count=question_count, difficulty=difficulty, question_type=mode,
+                focus_question_types=focus_types, on_model_call=on_model_call)
             return result, requests
     return asyncio.run(scenario())
 
@@ -157,3 +162,215 @@ def test_model_call_callback_counts_each_paid_retry_attempt(monkeypatch):
     assert result == expected
     assert len(requests) == 2
     assert calls == ['model_call', 'model_call']
+
+
+def fifteen_hard_mixed():
+    questions = []
+    baseline = fixtures('mixed')
+    canonical = baseline.questions[2].model_copy(deep=True)
+    canonical.question = 'Which immune response uses T cells?'
+    canonical.correct_answer = 'Cell-mediated immunity'
+    canonical.accepted_answers = ['Cell-mediated immunity', 'CMI']
+    canonical.grading.answer_groups = [['cell-mediated immunity', 'CMI']]
+    canonical.grading.required_group_count = 1
+    canonical.explanation = 'T cells are involved in cell-mediated immunity.'
+    for i in range(5):
+        mc = baseline.questions[0].model_copy(deep=True)
+        mc.question += f' Application {i}.'
+        tf = baseline.questions[1].model_copy(deep=True)
+        tf.question += f' Comparison {i}.'
+        short = (canonical if i == 0 else baseline.questions[2 + (i % 3)]).model_copy(deep=True)
+        short.question += f' Reasoning {i}.'
+        questions.extend([mc, tf, short])
+    return service.Quiz(title='Hard mixed practice', questions=questions)
+
+
+def test_hard_mixed_15_redundant_concept_surface_variants_need_no_retry(monkeypatch):
+    expected = fifteen_hard_mixed()
+    payload = compact(expected)
+    question = payload['questions'][2]
+    question['accepted_answers'] = [
+        'cell mediated immunity', ' CELL  MEDIATED IMMUNITY ', question['correct_answer'], 'CMI'
+    ]
+    calls = []
+    async def record_call():
+        calls.append('model_call')
+
+    result, requests = generate(monkeypatch, [payload], 'mixed', on_model_call=record_call,
+                                question_count=15, difficulty='hard')
+    assert result == expected
+    assert len(requests) == 1 and calls == ['model_call']
+    prompt = requests[0]['input'][0]['content']
+    assert 'exactly 15' in prompt
+    assert 'five multiple-choice, five true/false, and five short-answer' in prompt
+    assert 'unless weak-area practice prioritizes a type' in prompt
+    assert 'accepted_answers must be [correct_answer]' in prompt
+    assert 'literally contains at least one alias' in prompt
+    assert 'exact identifier, not a measured quantity' in prompt
+    assert 'compact structured JSON' in prompt
+    assert 'one brief explanation sentence' in prompt
+    assert 'VALIDATION RETRY' not in prompt
+
+
+@pytest.mark.parametrize('failure,category', [
+    ('partial_concept', 'concept_rubric'),
+    ('cross_group_alias', 'concept_rubric'),
+    ('symbol_concept', 'duplicate_accepted_answers'),
+    ('letter_minus', 'duplicate_accepted_answers'),
+    ('missing_canonical', 'other_validation_issue'),
+    ('exact_duplicate', 'duplicate_accepted_answers'),
+    ('numeric_duplicate', 'duplicate_accepted_answers'),
+    ('unsupported_spelling', 'duplicate_accepted_answers'),
+])
+def test_mixed_still_rejects_unsafe_or_incomplete_answers(monkeypatch, failure, category):
+    expected = fifteen_hard_mixed()
+    bad = compact(expected)
+    concept = bad['questions'][2]
+    if failure == 'partial_concept':
+        multi = next(q for q in bad['questions'] if q['question_type'] == 'short_answer'
+                     and q['grading']['required_group_count'] == 3)
+        multi['accepted_answers'].extend(['CBT', 'cbt'])
+    elif failure == 'cross_group_alias':
+        concept['grading']['answer_groups'].append(['CMI'])
+        concept['grading']['required_group_count'] = 2
+    elif failure == 'symbol_concept':
+        concept['correct_answer'] = 'A+B'
+        concept['accepted_answers'] = ['A+B', 'a+b']
+        concept['grading']['answer_groups'] = [['A+B']]
+    elif failure == 'letter_minus':
+        concept['correct_answer'] = 'A-B'
+        concept['accepted_answers'] = ['A-B', 'A B']
+        concept['grading']['answer_groups'] = [['A-B']]
+    elif failure == 'missing_canonical':
+        concept['accepted_answers'] = ['CMI', 'cmi']
+    elif failure == 'unsupported_spelling':
+        concept['correct_answer'] = 'Behavioural activation'
+        concept['accepted_answers'] = ['Behavioural activation', 'behavioral activation']
+        concept['grading']['answer_groups'] = [['behavioural activation']]
+    elif failure == 'exact_duplicate':
+        exact = next(q for q in bad['questions'] if q.get('grading', {}).get('grading_mode') == 'exact')
+        exact['accepted_answers'].append('tcp')
+    elif failure == 'numeric_duplicate':
+        numeric = next(q for q in bad['questions'] if q.get('grading', {}).get('grading_mode') == 'numeric')
+        numeric['accepted_answers'].append('2 G')
+    logs = []
+    monkeypatch.setattr(service, 'log_event', lambda event, **fields: logs.append((event, fields)))
+    result, requests = generate(monkeypatch, [bad, compact(expected)], 'mixed',
+                                question_count=15, difficulty='hard')
+    assert result == expected and len(requests) == 2
+    assert logs[0][0] == 'quiz_validation_failed'
+    assert logs[0][1]['stage'] == 'validation'
+    assert logs[0][1]['failure_category'] == category
+    assert logs[0][1]['issue_count'] >= 1
+    assert 'VALIDATION RETRY' in requests[1]['input'][0]['content']
+
+
+@pytest.mark.parametrize('failure,stage,category', [
+    ('incomplete', 'response', 'incomplete_response'),
+    ('missing', 'response', 'missing_parsed_output'),
+    ('invalid_json', 'schema', 'invalid_schema'),
+    ('schema', 'schema', 'invalid_schema'),
+    ('expansion', 'expansion', 'expansion_failed'),
+])
+def test_hard_mixed_15_parse_failures_are_safe_and_retried_once(monkeypatch, failure, stage, category):
+    expected = fifteen_hard_mixed()
+    bad = compact(expected)
+    if failure == 'incomplete':
+        bad = (bad, {'status': 'incomplete', 'incomplete_details': {'reason': 'max_output_tokens'}})
+    elif failure == 'missing':
+        bad = (bad, {'output': []})
+    elif failure == 'invalid_json':
+        bad = '{"private_document_fragment":'
+    elif failure == 'schema':
+        del bad['questions'][2]['grading']
+    elif failure == 'expansion':
+        bad['questions'][0].update(choices=['Only one'], correct_index=3)
+
+    logs = []
+    calls = []
+    async def record_call():
+        calls.append('model_call')
+    monkeypatch.setattr(service, 'log_event', lambda event, **fields: logs.append((event, fields)))
+    result, requests = generate(monkeypatch, [bad, compact(expected)], 'mixed', on_model_call=record_call,
+                                question_count=15, difficulty='hard')
+    assert result == expected and len(requests) == 2
+    assert calls == ['model_call', 'model_call']
+    assert len(logs) == 1
+    event, fields = logs[0]
+    assert event == 'quiz_validation_failed'
+    assert fields['stage'] == stage and fields['failure_category'] == category
+    assert fields['generation_attempt'] == 1 and fields['issue_count'] >= 1
+    retry = requests[-1]['input'][0]['content']
+    assert 'VALIDATION RETRY' in retry and 'compact, complete schema-compliant JSON' in retry
+    assert 'private_document_fragment' not in retry
+    assert 'private_document_fragment' not in str(logs)
+    calls.clear()
+    with pytest.raises(HTTPException) as error:
+        generate(monkeypatch, [bad], 'mixed', on_model_call=record_call,
+                 question_count=15, difficulty='hard')
+    assert error.value.status_code == 502
+    assert calls == ['model_call', 'model_call']
+
+
+def test_safe_log_fields_allow_only_validation_stage_and_category_enums():
+    fields = {
+        'stage': 'schema', 'failure_category': 'invalid_schema', 'issue_count': 2,
+        'generation_attempt': 1, 'raw_payload': 'private_document_fragment',
+    }
+    assert _safe_log_fields('quiz_validation_failed', fields) == {
+        'stage': 'schema', 'failure_category': 'invalid_schema', 'issue_count': 2, 'generation_attempt': 1,
+    }
+    for value in ('private_document_fragment', 1, {}, None):
+        invalid = dict(fields, stage=value, failure_category=value)
+        assert _safe_log_fields('quiz_validation_failed', invalid) == {'issue_count': 2, 'generation_attempt': 1}
+
+
+def test_short_answer_only_duplicate_remains_strict(monkeypatch):
+    expected = fixtures('short_answer')
+    bad = compact(expected)
+    answer = bad['questions'][0]['correct_answer']
+    # For this pure-letter accepted variant duplicated casing, only the mixed
+    # repair path applies; the existing short-answer-only validator stays strict.
+    bad['questions'][0]['accepted_answers'].append(answer.upper())
+    result, requests = generate(monkeypatch, [bad, compact(expected)], 'short_answer')
+    assert result == expected and len(requests) == 2
+
+
+def test_mixed_balance_is_guidance_not_new_validation_rule(monkeypatch):
+    expected = fifteen_hard_mixed()
+    # 4 MCQ, 4 true/false, 7 short answers for a focused student.
+    for index in (0, 1):
+        replacement = expected.questions[2].model_copy(deep=True)
+        replacement.question += f' Focus exercise {index}.'
+        expected.questions[index] = replacement
+    result, requests = generate(monkeypatch, [compact(expected)], 'mixed', question_count=15,
+                                difficulty='hard', focus_types='short_answer')
+    assert result == expected and len(requests) == 1
+    assert 'Priority question types:\nshort_answer' in requests[0]['input'][0]['content']
+
+    expected.questions = expected.questions[:10]
+    result, requests = generate(monkeypatch, [compact(expected)], 'mixed', question_count=10)
+    assert result == expected and len(requests) == 1
+
+
+def test_invalid_parsed_object_is_not_expanded(monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    logs = []
+    expected = fifteen_hard_mixed()
+    async def parse(**kwargs):
+        calls.append('model_call')
+        output = {} if len(calls) == 1 else service.GeneratedQuiz.model_validate(compact(expected))
+        return SimpleNamespace(status='completed', output_parsed=output)
+    async def get_client(_):
+        return SimpleNamespace(responses=SimpleNamespace(parse=parse))
+    monkeypatch.setenv('OPENAI_API_KEY', 'synthetic')
+    monkeypatch.setattr(service, 'get_openai_client', get_client)
+    monkeypatch.setattr(service, 'log_event', lambda event, **fields: logs.append((event, fields)))
+    result = asyncio.run(service.generate_quiz_from_pages(
+        pages=[{'page_number': 7, 'text': 'Photosynthesis stores chemical energy. ' * 30}],
+        question_count=15, difficulty='hard', question_type='mixed'))
+    assert result == expected and calls == ['model_call', 'model_call']
+    assert len(logs) == 1
+    assert logs[0][1]['stage'] == 'response'
+    assert logs[0][1]['failure_category'] == 'invalid_parsed_output'
