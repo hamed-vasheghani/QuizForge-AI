@@ -1,0 +1,98 @@
+name: Rotate production OpenAI API key
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/lightsail-openai-key-rotation.yml"
+      - "scripts/production/lightsail/rotate_openai_key*.py"
+      - "scripts/production/lightsail/test_rotate_openai_key.py"
+      - "scripts/production/lightsail/host_control.py"
+      - "scripts/production/lightsail/manual_dispatch.py"
+      - "scripts/production/lightsail/ssh-host-pins.json"
+      - "scripts/production/requirements.lock"
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Type rotate-production-openai-key to replace the live guard credential
+        required: true
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11.16"
+      - name: Validate rotation with synthetic fixtures only
+        run: |
+          python -m py_compile scripts/production/lightsail/rotate_openai_key*.py
+          python -m unittest scripts.production.lightsail.test_rotate_openai_key -v
+
+  rotate:
+    needs: validate
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1 &&
+      inputs.confirmation == 'rotate-production-openai-key'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: quizforge-permanent-existing-release-promotion
+      cancel-in-progress: false
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11.16"
+      - name: Verify trusted manual context
+        env:
+          ROTATION_CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          python - <<'PY'
+          import os
+          from scripts.production.lightsail.manual_dispatch import require_manual_dispatch
+          require_manual_dispatch()
+          if os.environ.get("ROTATION_CONFIRMATION") != "rotate-production-openai-key":
+              raise ValueError("Explicit confirmation required")
+          PY
+      - name: Install locked AWS SDK dependencies
+        run: python -m pip install --require-hashes -r scripts/production/requirements.lock
+      - name: Assume bounded Lightsail host access
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: qf-production-openai-rotation
+          role-duration-seconds: 900
+          aws-region: ca-central-1
+          mask-aws-account-id: true
+          unset-current-credentials: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":[
+              "lightsail:GetInstance","lightsail:GetStaticIp","lightsail:GetInstancePortStates",
+              "lightsail:OpenInstancePublicPorts","lightsail:CloseInstancePublicPorts","lightsail:GetInstanceAccessDetails"
+            ],"Resource":"*"}]}
+      - name: Rotate only the production guard credential
+        env:
+          ROTATION_CONFIRMATION: ${{ inputs.confirmation }}
+          LIGHTSAIL_ADMIN_IPV4_CIDR: ${{ secrets.LIGHTSAIL_ADMIN_IPV4_CIDR }}
+          PRODUCTION_OPENAI_API_KEY: ${{ secrets.PRODUCTION_OPENAI_API_KEY }}
+        run: >-
+          python -m scripts.production.lightsail.rotate_openai_key
+          scripts/production/lightsail/ssh-host-pins.json

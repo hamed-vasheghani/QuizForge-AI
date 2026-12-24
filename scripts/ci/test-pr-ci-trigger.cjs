@@ -43,6 +43,7 @@ for (const [workflow, job, confirmation] of [
   ['lightsail-database-migrations', 'migrate'],
   ['lightsail-frontend-hotfix', 'deploy'],
   ['lightsail-manual-control', 'control'],
+  ['lightsail-openai-key-rotation', 'rotate', 'rotate-production-openai-key'],
   ['lightsail-production-quiz-e2e', 'production-e2e'],
   ['lightsail-ssh-host-trust-probe', 'probe'],
   ['lightsail-study-notifier-activation', 'activate'],
@@ -87,6 +88,16 @@ for (const [workflow, job, confirmation] of [
         assert.ok(beforeAws.length < section.length, 'expected the registration AWS sessions')
         assert.match(beforeAws, /^          require_registration_context\(\)$/m)
         assert.equal((section.match(/^          REGISTRATION_CONFIRMATION: \$\{\{ inputs\.confirmation \}\}$/gm) || []).length, 2)
+      } else if (workflow === 'lightsail-openai-key-rotation') {
+        assert.doesNotMatch(header, /^  push:$/m)
+        assert.match(header, /^      - "scripts\/production\/lightsail\/manual_dispatch\.py"$/m)
+        const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
+        assert.match(beforeAws, /^          require_manual_dispatch\(\)$/m)
+        const secretSteps = source.split(/^      - /m).filter(step => step.includes('secrets.PRODUCTION_OPENAI_API_KEY'))
+        assert.equal(secretSteps.length, 1)
+        assert.match(secretSteps[0], /^name: Rotate only the production guard credential/m)
+        assert.match(secretSteps[0], /python -m scripts\.production\.lightsail\.rotate_openai_key/)
+        assert.doesNotMatch(header, /PRODUCTION_OPENAI_API_KEY/)
       } else {
         assert.match(header, /^  push:$/m)
       }
