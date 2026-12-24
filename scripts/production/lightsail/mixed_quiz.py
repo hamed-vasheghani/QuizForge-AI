@@ -1,4 +1,4 @@
-"""Manual controller for the reviewed mixed-quiz generator on Lightsail.
+"""Manual controller for the reviewed weak-area practice generator on Lightsail.
 
 The only bytes sent to the remote transaction on stdin are the pinned Python
 module. Existing provider credentials stay on the host throughout.
@@ -29,10 +29,10 @@ from scripts.production.lightsail.rotate_openai_key_remote import PREFLIGHT, ROL
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[2] / "reviewed-app/backend/quiz_service.py"
-SOURCE_SHA256 = "ea4c1121adbafe73cfacea68cde6476717a8d9251ba98117715821d75daa6444"
+SOURCE_SHA256 = remote.PATCH_SHA
 MODES = ("inspect", "apply", "rollback")
 FAILURES = {
-    PREFLIGHT: "Preflight refused the mixed quiz operation. Inspect the host before retrying.",
+    PREFLIGHT: "Preflight refused the weak practice operation. Inspect the host before retrying.",
     remote.RELEASE_REFUSED: "Preflight refused the release, Compose configuration or service identities.",
     remote.STORAGE_REFUSED: "Preflight refused the backup or file mount configuration.",
     remote.PROTECTED_REFUSED: "Preflight refused the protected files, pricing or environment configuration.",
@@ -52,8 +52,8 @@ def confirmed_mode() -> str:
             or os.environ.get("GITHUB_ACTOR") != "hamed-vasheghani"
             or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "hamed-vasheghani"):
         raise ValueError("Owner dispatch required")
-    mode = os.environ.get("MIXED_QUIZ_MODE")
-    if mode not in MODES or os.environ.get("MIXED_QUIZ_CONFIRMATION") != f"{mode}-mixed-quiz":
+    mode = os.environ.get("WEAK_PRACTICE_MODE")
+    if mode not in MODES or os.environ.get("WEAK_PRACTICE_CONFIRMATION") != f"{mode}-weak-practice":
         raise ValueError("Explicit mode-specific confirmation required")
     return mode
 
@@ -160,7 +160,7 @@ def operate(mode: str, payload: bytes) -> bool:
     if outcome:
         print(FAILURES.get(outcome, FAILURES[UNCERTAIN]))
     else:
-        print(f"Remote mixed quiz {mode} verified.")
+        print(f"Remote weak practice {mode} verified.")
     return outcome == 0 and restored
 
 

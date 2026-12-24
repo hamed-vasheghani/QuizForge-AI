@@ -46,7 +46,7 @@ const TRUSTED_WORKFLOW_BLOBS = Object.freeze({
   '.github/workflows/lightsail-database-migrations.yml':'9c45798a4d8ba5864f014a4cb17f58915a578a80',
   '.github/workflows/lightsail-frontend-hotfix.yml':'e318d662fad06caabc8d81053a4a96cfd756460d',
   '.github/workflows/lightsail-manual-control.yml':'cb062728affd8d799103955a9dcddea16e80a790',
-  '.github/workflows/lightsail-mixed-quiz.yml':'44563dcef8497b63233bc5a808520d6a2a8c3c35',
+  '.github/workflows/lightsail-mixed-quiz.yml':'85a5a491d8d3332a4bda4524cc78df28cfaca221',
   '.github/workflows/lightsail-openai-key-rotation.yml':'d5e290121ff3f6a666766085bbde3beeb26bb23e',
   '.github/workflows/lightsail-production-quiz-e2e.yml':'d99f2ec9c60df72b92d4fe5b614be34f094bcf3f',
   '.github/workflows/lightsail-production-recovery-drill.yml':'99be32cea9d600734748bc003b1575098270303d',
