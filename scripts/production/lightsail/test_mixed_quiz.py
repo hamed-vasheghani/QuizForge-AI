@@ -33,8 +33,8 @@ class ControllerTests(unittest.TestCase):
             "GITHUB_ACTOR_ID": "148009407",
             "GITHUB_ACTOR": "hamed-vasheghani",
             "GITHUB_TRIGGERING_ACTOR": "hamed-vasheghani",
-            "MIXED_QUIZ_MODE": "inspect",
-            "MIXED_QUIZ_CONFIRMATION": "inspect-mixed-quiz",
+            "WEAK_PRACTICE_MODE": "inspect",
+            "WEAK_PRACTICE_CONFIRMATION": "inspect-weak-practice",
             "LIGHTSAIL_ADMIN_IPV4_CIDR": self.ADMIN,
             "AWS_SESSION_TOKEN": "synthetic-cloud-session",
         }, clear=True))
@@ -68,7 +68,7 @@ class ControllerTests(unittest.TestCase):
     def test_accepted_modes_require_exact_confirmation(self):
         for mode in ("inspect", "apply", "rollback"):
             with self.subTest(mode=mode), patch.dict(os.environ, {
-                "MIXED_QUIZ_MODE": mode, "MIXED_QUIZ_CONFIRMATION": f"{mode}-mixed-quiz",
+                "WEAK_PRACTICE_MODE": mode, "WEAK_PRACTICE_CONFIRMATION": f"{mode}-weak-practice",
             }):
                 self.assertEqual(controller.reviewed_request(), (mode, self.DATA))
         self.sdk.client.assert_not_called()
@@ -78,11 +78,12 @@ class ControllerTests(unittest.TestCase):
                             ("GITHUB_REPOSITORY_ID", "123"), ("GITHUB_REPOSITORY", "other/QuizForge-AI"),
                             ("GITHUB_ACTOR_ID", "123"), ("GITHUB_ACTOR", "other"),
                             ("GITHUB_TRIGGERING_ACTOR", "other"),
-                            ("GITHUB_EVENT_NAME", "pull_request"), ("MIXED_QUIZ_MODE", "apply"),
-                            ("MIXED_QUIZ_CONFIRMATION", "apply-mixed-quiz")):
+                            ("GITHUB_EVENT_NAME", "pull_request"), ("WEAK_PRACTICE_MODE", "apply"),
+                            ("WEAK_PRACTICE_CONFIRMATION", "inspect-mixed-quiz"),
+                            ("WEAK_PRACTICE_CONFIRMATION", "apply-weak-practice")):
             with self.subTest(name=name), patch.dict(os.environ, {name: value}):
                 self.assertEqual(controller.main(), 1)
-        with patch.dict(os.environ, {"MIXED_QUIZ_MODE": "other", "MIXED_QUIZ_CONFIRMATION": "other-mixed-quiz"}):
+        with patch.dict(os.environ, {"WEAK_PRACTICE_MODE": "other", "WEAK_PRACTICE_CONFIRMATION": "other-weak-practice"}):
             self.assertEqual(controller.main(), 1)
         self.sdk.client.assert_not_called()
         self.ssh.assert_not_called()
@@ -226,10 +227,10 @@ class WorkflowTests(unittest.TestCase):
                      "github.repository == 'hamed-vasheghani/QuizForge-AI'", "github.repository_id == '1307099196'",
                      "github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'",
                      "github.run_attempt == 1", "group: quizforge-permanent-existing-release-promotion",
-                     "ref: d6f39d60a339aa38c9b2ada17b38e47fd592de87", "sparse-checkout: /backend/quiz_service.py"):
+                     "ref: 3a8382c90accd39e54f9077c3cafa64773f19ce5", "sparse-checkout: /backend/quiz_service.py"):
             self.assertIn(line, operation)
         for mode in controller.MODES:
-            self.assertIn(f"inputs.mode == '{mode}' && inputs.confirmation == '{mode}-mixed-quiz'", operation)
+            self.assertIn(f"inputs.mode == '{mode}' && inputs.confirmation == '{mode}-weak-practice'", operation)
         self.assertLess(operation.index("reviewed_request()"), operation.index("configure-aws-credentials"))
         policy = json.loads(operation.split("inline-session-policy: >-")[1].split("\n      - name:")[0])
         self.assertEqual(len(policy["Statement"]), 1)

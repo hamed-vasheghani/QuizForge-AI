@@ -1,4 +1,4 @@
-name: Lightsail mixed quiz fix
+name: Lightsail weak-area practice fix
 
 on:
   pull_request:
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Inspect only, apply the reviewed generator, or restore its predecessor
+        description: Inspect only, apply the weak-area fix, or restore the previous Mixed quiz fix
         required: true
         type: choice
         default: inspect
@@ -23,7 +23,7 @@ on:
           - apply
           - rollback
       confirmation:
-        description: Type inspect-mixed-quiz, apply-mixed-quiz or rollback-mixed-quiz to match the operation
+        description: Type inspect-weak-practice, apply-weak-practice or rollback-weak-practice to match the operation
         required: true
         type: string
 
@@ -48,8 +48,8 @@ jobs:
       - name: Require trusted manual dispatch and matching confirmation
         if: github.event_name == 'workflow_dispatch'
         env:
-          MIXED_QUIZ_MODE: ${{ inputs.mode }}
-          MIXED_QUIZ_CONFIRMATION: ${{ inputs.confirmation }}
+          WEAK_PRACTICE_MODE: ${{ inputs.mode }}
+          WEAK_PRACTICE_CONFIRMATION: ${{ inputs.confirmation }}
         run: python -c 'from scripts.production.lightsail.mixed_quiz import confirmed_mode; confirmed_mode()'
 
   operate:
@@ -62,9 +62,9 @@ jobs:
       github.run_attempt == 1 &&
       github.actor == 'hamed-vasheghani' &&
       github.triggering_actor == 'hamed-vasheghani' &&
-      ((inputs.mode == 'inspect' && inputs.confirmation == 'inspect-mixed-quiz') ||
-       (inputs.mode == 'apply' && inputs.confirmation == 'apply-mixed-quiz') ||
-       (inputs.mode == 'rollback' && inputs.confirmation == 'rollback-mixed-quiz'))
+      ((inputs.mode == 'inspect' && inputs.confirmation == 'inspect-weak-practice') ||
+       (inputs.mode == 'apply' && inputs.confirmation == 'apply-weak-practice') ||
+       (inputs.mode == 'rollback' && inputs.confirmation == 'rollback-weak-practice'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -75,8 +75,8 @@ jobs:
       cancel-in-progress: false
     env:
       AWS_EC2_METADATA_DISABLED: "true"
-      MIXED_QUIZ_MODE: ${{ inputs.mode }}
-      MIXED_QUIZ_CONFIRMATION: ${{ inputs.confirmation }}
+      WEAK_PRACTICE_MODE: ${{ inputs.mode }}
+      WEAK_PRACTICE_CONFIRMATION: ${{ inputs.confirmation }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -84,17 +84,17 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11.16"
-      - name: Check out only the reviewed generator from merged PR 725
+      - name: Check out only the reviewed weak-area practice generator
         uses: actions/checkout@v7
         with:
-          ref: d6f39d60a339aa38c9b2ada17b38e47fd592de87
+          ref: 3a8382c90accd39e54f9077c3cafa64773f19ce5
           path: reviewed-app
           sparse-checkout: /backend/quiz_service.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Verify manual context and generator digest before AWS access
         run: |
-          test "$(git -C reviewed-app rev-parse HEAD)" = "d6f39d60a339aa38c9b2ada17b38e47fd592de87"
+          test "$(git -C reviewed-app rev-parse HEAD)" = "3a8382c90accd39e54f9077c3cafa64773f19ce5"
           python -c 'from scripts.production.lightsail.mixed_quiz import reviewed_request; reviewed_request()'
       - name: Install locked AWS SDK dependencies
         run: python -m pip install --require-hashes -r scripts/production/requirements.lock
@@ -102,7 +102,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          role-session-name: qf-production-mixed-quiz
+          role-session-name: qf-production-weak-practice
           role-duration-seconds: 900
           aws-region: ca-central-1
           mask-aws-account-id: true
