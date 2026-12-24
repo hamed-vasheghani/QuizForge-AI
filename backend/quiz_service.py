@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from typing import Literal
 
 import pymupdf
@@ -117,6 +118,66 @@ def expand_generated_quiz(generated):
             })
         questions.append(values)
     return Quiz(title=generated.title, questions=questions)
+
+
+def _concept_variant_key(value: str) -> str | None:
+    """Conservative surface equivalence, only for plain letter-based concepts.
+
+    Do not use the broader grader normalization to repair duplicates: it also
+    folds spelling and punctuation, which can erase meaningful distinctions.
+    """
+    stripped = value.strip()
+    if (not re.fullmatch(r"[A-Za-z]+(?:(?:\s+|-)[A-Za-z]+)*", stripped)
+            or re.search(r"(?<![A-Za-z])[A-Za-z]-[A-Za-z](?![A-Za-z])", stripped)):
+        return None
+    return " ".join(stripped.lower().replace("-", " ").split())
+
+
+def _remove_redundant_concept_variants(quiz: Quiz) -> None:
+    for question in quiz.questions:
+        if question.question_type != "short_answer" or question.grading.grading_mode != "concepts":
+            continue
+        answers: list[str] = []
+        seen: dict[str, int] = {}
+        for answer in question.accepted_answers:
+            key = _concept_variant_key(answer)
+            if key is None:
+                # Preserve ambiguous, empty, or symbol-bearing values so the
+                # existing strict validator still decides their validity.
+                answers.append(answer)
+            elif key not in seen:
+                seen[key] = len(answers)
+                answers.append(answer)
+            elif answer == question.correct_answer:
+                # Keep the exact canonical spelling if supplied, not merely
+                # the first equivalent form. Never synthesize a missing answer.
+                answers[seen[key]] = answer
+        question.accepted_answers = answers
+
+
+def _validation_failure_category(errors: list[str]) -> str:
+    categories = set()
+    for issue in errors:
+        if "duplicate accepted answers" in issue:
+            categories.add("duplicate_accepted_answers")
+        elif "concept" in issue or "partially correct accepted answer" in issue:
+            categories.add("concept_rubric")
+        elif "numeric" in issue:
+            categories.add("numeric_rubric")
+        else:
+            categories.add("other_validation_issue")
+    return next(iter(categories)) if len(categories) == 1 else "multiple_validation_issues"
+
+
+def _log_validation_failure(attempt: int, stage: str, category: str, issue_count: int) -> None:
+    log_event(
+        "quiz_validation_failed",
+        level=logging.WARNING,
+        generation_attempt=attempt + 1,
+        issue_count=issue_count,
+        stage=stage,
+        failure_category=category,
+    )
 
 
 def validate_pdf_content_type(
@@ -385,45 +446,23 @@ For a short-answer question:
 - question_type must be "short_answer".
 - choices must be an empty list.
 - correct_index must be -1.
-- correct_answer must contain a concise expected answer.
-- accepted_answers must contain the correct answer.
-- accepted_answers should include reasonable variations of the answer.
-- Include common abbreviations when clearly appropriate.
-- Include singular and plural variants when both mean the same thing.
-- Include hyphenated and non-hyphenated variants when appropriate.
-- Include concise expanded versions when appropriate.
-- If the answer is a number or code such as 404, include forms such as "404", "HTTP 404", and "404 Not Found" when supported.
-- If the answer is a technology or library name, include common phrasing variants when appropriate.
-- Do not include answers that are only partially correct.
-- Do not include unrelated synonyms.
-- Keep expected answers short enough to grade automatically.
-- Prefer objectively gradable factual answers.
-- Do not ask broad essay questions.
+- Make the expected answer a concise, objectively gradable fact, term, value, or short list, not an essay.
+- Always include correct_answer as a complete answer in accepted_answers.
+- For concepts and numeric grading, accepted_answers must be [correct_answer]. The grading rubric handles aliases and compatible numeric units without repeating accepted answers.
+- For exact grading, use the precise answer or code and only genuinely distinct, complete alternate forms if clearly supported by the PDF. Never list case, whitespace, hyphen, spelling-only, or redundant variants. A code like HTTP status 404 is an exact identifier, not a measured quantity.
+- Do not include partially correct answers or unsupported synonyms.
 
 SHORT ANSWER GRADING RUBRIC:
 
-- grading_version must be 2.
-- Choose grading_mode from "concepts", "exact", or "numeric".
-- Prefer "concepts" for ordinary factual short answers.
-- For "concepts", create one answer_group for every distinct acceptable concept the student may provide.
-- Each answer_group contains aliases that mean the SAME concept, such as a full term, a standard abbreviation, spelling variants, or an equivalent wording clearly supported by the PDF.
-- Never place two different required concepts in the same answer_group.
-- Set required_group_count to the number of distinct concepts the question requires for full credit.
-- If the question asks for all listed items, required_group_count should equal the number of required groups.
-- If the question asks for any N items from a larger valid set, include groups for the valid options and set required_group_count to N.
-- Order must not matter for concept answers.
-- A student may mix abbreviations and expanded terms across different concepts.
-- Use "exact" only when the whole answer truly needs to match one accepted wording or code-like value. For exact mode, answer_groups must be empty and required_group_count must be 0.
-- Use "numeric" when the answer is fundamentally a number. Set numeric_value to the expected value, numeric_tolerance to an appropriate non-negative tolerance supported by the question, and numeric_unit to the unit or an empty string.
-- For numeric answers with a measurement unit, numeric_unit should use a concise canonical unit such as "g", "mg", "kg", "m", "cm", "mm", "L", "mL", "s", "min", "h", "%", "°C", or "°F" when that unit is supported by the PDF.
-- Do not leave numeric_unit empty when the numeric answer requires a unit for correctness.
-- Use an empty numeric_unit only for genuinely unitless quantities.
-- The grader can convert common compatible mass, length, volume, time, percentage, and Celsius/Fahrenheit units before applying numeric_tolerance.
-- numeric_tolerance is expressed in the expected numeric_unit after conversion.
-- For non-numeric modes, numeric_value and numeric_tolerance must be 0 and numeric_unit must be an empty string.
-- For concept mode, numeric_value and numeric_tolerance must be 0 and numeric_unit must be an empty string.
+- grading_version must be 2; grading_mode is "concepts", "exact", or "numeric".
+- Prefer "concepts" for ordinary factual answers. Each answer_group represents one distinct concept; include only nonredundant, supported aliases for that concept, such as its term and standard abbreviation. Different concepts require different groups, never the same alias in different groups.
+- Set required_group_count to the number of concepts required for full credit. If any N of a larger valid set are requested, include the distinct valid groups and require N.
+- Write correct_answer so it literally contains at least one alias from each of the required number of distinct groups; a loose paraphrase without those phrases will not satisfy the rubric. Every accepted answer must satisfy the entire rubric, not just a single alias from a partial answer.
+- Concept answers are order-independent and may mix abbreviations and expanded terms.
+- Use "exact" when a precise wording or identifier is required. For exact mode, answer_groups must be empty and required_group_count must be 0.
+- Use "numeric" for a numerical quantity; set numeric_value, an appropriate non-negative numeric_tolerance, and numeric_unit to the expected unit (or an empty string only for a genuinely unitless quantity). Use concise canonical units such as "g", "mg", "kg", "m", "cm", "mm", "L", "mL", "s", "min", "h", "%", "°C", or "°F" when supported. The grader converts compatible units before applying tolerance in numeric_unit; do not repeat converted values in accepted_answers.
 - For numeric mode, answer_groups must be empty and required_group_count must be 0.
-- Keep accepted_answers for backward compatibility and include complete fully-correct answer variants there; do not put partially correct fragments in accepted_answers.""")
+- For non-numeric modes, numeric_value and numeric_tolerance must be 0 and numeric_unit must be an empty string.""")
     if question_type == 'mixed':
         rules.append('Use all three question types, with at least one of each. Distribute the remaining questions reasonably.')
     else:
@@ -564,6 +603,16 @@ Earlier missed questions:
 - Prefer questions that help test whether the student now understands the weak material.
 """
 
+    mixed_hard_guidance = ""
+    if question_type == "mixed" and question_count == 15 and difficulty == "hard":
+        mixed_hard_guidance = (
+            "For 15 hard mixed questions, aim for five multiple-choice, five true/false, "
+            "and five short-answer questions unless weak-area practice prioritizes a type; "
+            "include all three types and exactly 15 total. "
+            "Make the questions challenging through comparisons, application, and reasoning "
+            "supported by the PDF, not longer answers or verbose rubrics."
+        )
+
     prompt = f"""
 Create a practice quiz using only the supplied study material.
 
@@ -584,7 +633,9 @@ GENERAL RULES:
 - Avoid duplicate questions.
 - Spread questions across different parts of the PDF when possible.
 - Every correct answer must be clearly supported by the PDF.
-- Include a concise explanation for every answer.
+- Keep questions, choice text, answers and grading rubrics concise.
+- Include one brief explanation sentence for every answer.
+- Return only compact structured JSON matching the specified schema; omit commentary and markdown.
 - Include the PDF page number or page numbers supporting every answer.
 - Only cite page numbers that actually exist in the PDF.
 - Give the quiz a short descriptive title.
@@ -604,6 +655,8 @@ Hard:
 - Questions must still be answerable only from the supplied PDF.
 
 {question_mode_instructions(question_type)}
+
+{mixed_hard_guidance}
 """
 
     client = await get_openai_client(
@@ -613,6 +666,10 @@ Hard:
     quiz = None
     validation_errors: list[str] = []
 
+    response_schema = (
+        GeneratedChoiceQuiz if question_type in ("multiple_choice", "true_false")
+        else Quiz if question_type == "short_answer" else GeneratedQuiz
+    )
     for generation_attempt in range(2):
         retry_instruction = ""
 
@@ -625,8 +682,7 @@ Hard:
 
 VALIDATION RETRY:
 
-The previous generated quiz was rejected by the application's deterministic validator.
-Generate the entire quiz again and correct all of these structural or grading-rubric issues:
+Generate the entire quiz again as compact, complete schema-compliant JSON. Keep all required fields, concise answers and one-sentence explanations; correct these issues:
 {issue_list}
 
 Do not mention the retry or validation process in the quiz.
@@ -655,10 +711,10 @@ Do not mention the retry or validation process in the quiz.
                         ),
                     },
                 ],
-                text_format=(GeneratedChoiceQuiz if question_type in ('multiple_choice', 'true_false')
-                             else Quiz if question_type == 'short_answer' else GeneratedQuiz),
+                text_format=response_schema,
             )
-        except ValidationError:
+        except ValidationError as error:
+            _log_validation_failure(generation_attempt, "schema", "invalid_schema", error.error_count())
             validation_errors = ['The response must match the requested structured quiz schema.']
             continue
         except OpenAIError as error:
@@ -677,17 +733,34 @@ Do not mention the retry or validation process in the quiz.
                 ),
             ) from error
 
-        if response.output_parsed is None:
-            validation_errors = [
-                "The response could not be parsed into the quiz schema."
-            ]
+        status = getattr(response, "status", None)
+        if status is not None and status != "completed":
+            _log_validation_failure(generation_attempt, "response", "incomplete_response", 1)
+            validation_errors = ["Return a complete quiz with exactly the requested number of questions."]
+            continue
+
+        parsed = getattr(response, "output_parsed", None)
+        if parsed is None:
+            _log_validation_failure(generation_attempt, "response", "missing_parsed_output", 1)
+            validation_errors = ["Return the complete quiz in the requested structured JSON schema."]
+            continue
+        if not isinstance(parsed, response_schema):
+            _log_validation_failure(generation_attempt, "response", "invalid_parsed_output", 1)
+            validation_errors = ["Return a quiz matching the requested structured JSON schema."]
             continue
 
         try:
-            quiz = expand_generated_quiz(response.output_parsed)
+            quiz = expand_generated_quiz(parsed)
         except (ValueError, ValidationError):
+            _log_validation_failure(generation_attempt, "expansion", "expansion_failed", 1)
             validation_errors = ['Every correct choice index must refer to an existing choice.']
             continue
+
+        # The mixed model sometimes emits both surface forms of the same
+        # concept despite the instructions. Only remove demonstrably redundant
+        # variants; the unmodified deterministic validator remains decisive.
+        if question_type == "mixed":
+            _remove_redundant_concept_variants(quiz)
 
         validation_errors = (
             get_quiz_validation_errors(
@@ -702,13 +775,9 @@ Do not mention the retry or validation process in the quiz.
         if not validation_errors:
             break
 
-        log_event(
-            "quiz_validation_failed",
-            level=logging.WARNING,
-            generation_attempt=(
-                generation_attempt + 1
-            ),
-            issue_count=len(validation_errors),
+        _log_validation_failure(
+            generation_attempt, "validation",
+            _validation_failure_category(validation_errors), len(validation_errors),
         )
 
     if quiz is None or validation_errors:

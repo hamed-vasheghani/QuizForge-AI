@@ -67,7 +67,7 @@ _LOG_EVENT_FIELDS = {
     "pdf_ocr_error": {"error_type"},
     "pdf_ocr_completed": {"attempted_page_count", "improved_page_count", "page_count", "remaining_scanned_likely", "duration_ms"},
     "openai_quiz_generation_error": {"error_type"},
-    "quiz_validation_failed": {"generation_attempt", "issue_count"},
+    "quiz_validation_failed": {"generation_attempt", "issue_count", "stage", "failure_category"},
     "document_cache_store_skipped": {"reason"},
     "document_cache_backend_error": {"operation", "error_type"},
     "quiz_generation_lock_backend_error": {"operation", "fallback", "error_type"},
@@ -81,6 +81,12 @@ _SNAPSHOT_NUMBER_FIELDS = frozenset({"http_requests_total", "http_5xx_total", "a
 _SNAPSHOT_TIMING_NAMES = frozenset({"http", "quiz", "auth", "document_cache_lookup", "document_cache_write", "pdf_extraction", "openai_generation", "quiz_validation", "quiz_cache_lookup", "quiz_cache_write"})
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 _REQUEST_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
+_VALIDATION_STAGES = frozenset({"schema", "response", "expansion", "validation"})
+_VALIDATION_CATEGORIES = frozenset({
+    "invalid_schema", "incomplete_response", "missing_parsed_output", "invalid_parsed_output",
+    "expansion_failed", "duplicate_accepted_answers", "concept_rubric", "numeric_rubric",
+    "multiple_validation_issues", "other_validation_issue",
+})
 _ERROR_TYPES = frozenset({"APIConnectionError", "APITimeoutError", "AttributeError", "AuthenticationError", "BadRequestError", "BusyLoadingError", "ConnectionError", "InternalServerError", "InvalidResponse", "OpenAIError", "RateLimitError", "RedisError", "ResponseError", "RuntimeError", "TimeoutError", "TypeError", "ValidationError", "ValueError"})
 
 
@@ -118,6 +124,12 @@ def _safe_log_fields(event: str, fields: dict[str, Any]):
                 safe[key] = sorted(item for item in value if isinstance(item, str) and item in _METRIC_NAMES)
         elif key == "timing_name" and isinstance(value, str) and value in _TIMING_NAMES:
             safe[key] = value
+        elif key == "stage":
+            if isinstance(value, str) and value in _VALIDATION_STAGES:
+                safe[key] = value
+        elif key == "failure_category":
+            if isinstance(value, str) and value in _VALIDATION_CATEGORIES:
+                safe[key] = value
         elif key == "error_type" and isinstance(value, str) and value in _ERROR_TYPES:
             safe[key] = value
         elif key == "cache_result" and isinstance(value, str) and value in {"hit", "miss"}:
