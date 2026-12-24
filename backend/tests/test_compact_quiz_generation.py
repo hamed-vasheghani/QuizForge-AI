@@ -61,7 +61,8 @@ def fixtures(mode):
     return service.Quiz(title='Synthetic quiz', questions=questions)
 
 
-def generate(monkeypatch, outputs, mode, on_model_call=None, *, question_count=5, difficulty="medium", focus_types=""):
+def generate(monkeypatch, outputs, mode, on_model_call=None, *, question_count=5, difficulty="medium",
+             focus_types="", focus_pages="", avoid_questions="[]", pages=None):
     requests = []
     async def scenario():
         def handler(request):
@@ -81,10 +82,11 @@ def generate(monkeypatch, outputs, mode, on_model_call=None, *, question_count=5
             async def get_client(_): return client
             monkeypatch.setenv('OPENAI_API_KEY', 'synthetic')
             monkeypatch.setattr(service, 'get_openai_client', get_client)
-            result = await service.generate_quiz_from_pages(pages=[{'page_number': 7,
+            result = await service.generate_quiz_from_pages(pages=pages if pages is not None else [{'page_number': 7,
                 'text': 'Photosynthesis stores chemical energy. TCP provides reliable delivery. The mass is 2 g. ' * 20}],
                 question_count=question_count, difficulty=difficulty, question_type=mode,
-                focus_question_types=focus_types, on_model_call=on_model_call)
+                focus_question_types=focus_types, focus_pages=focus_pages,
+                avoid_questions=avoid_questions, on_model_call=on_model_call)
             return result, requests
     return asyncio.run(scenario())
 
@@ -334,6 +336,196 @@ def test_short_answer_only_duplicate_remains_strict(monkeypatch):
     bad['questions'][0]['accepted_answers'].append(answer.upper())
     result, requests = generate(monkeypatch, [bad, compact(expected)], 'short_answer')
     assert result == expected and len(requests) == 2
+
+
+PRACTICE_PAGES = [
+    {'page_number': 1, 'text': 'Muscles contract to enable movement. ' * 10},
+    {'page_number': 2, 'text': ('The rib cage protects the heart and lungs. The heart circulates blood '
+                              'and the lungs are involved in breathing. The skull protects the brain. ') * 5},
+    {'page_number': 3, 'text': ('The skeletal system supports the body, protects its organs and enables movement. '
+                              'An adult skeleton has 206 bones. This diagram labels the skeleton S1 or SK1. ') * 5},
+]
+PRACTICE_MISSES = ['Which two organs does the rib cage protect?', 'What does the skeletal system do?']
+
+
+def practice_fixture():
+    def question(text, answer, groups, count, explanation, pages, *, mode='concepts',
+                 exact_alternates=(), numeric_value=0):
+        return dict(question_type='short_answer', question=text, correct_answer=answer,
+                    exact_alternate_answers=list(exact_alternates), explanation=explanation,
+                    source_pages=pages, grading=dict(grading_version=2, grading_mode=mode,
+                        answer_groups=groups, required_group_count=count, numeric_value=numeric_value,
+                        numeric_tolerance=0, numeric_unit=''))
+
+    return dict(title='Skeletal system practice', questions=[
+        question('Why could a damaged rib cage put both breathing and circulation at risk? Name both organs.',
+                 'Heart and lungs.', [['heart', 'Heart'], ['lungs', 'LUNGS']], 2,
+                 'The rib cage protects the two organs involved in these functions.', [2]),
+        question('Which two skeletal functions help maintain body shape and keep delicate organs safe?',
+                 'Support, protection.', [['support'], ['protection', 'Protection']], 2,
+                 'The skeletal system supports the body and protects the organs.', [3]),
+        question('What shared role of the skull and the rib cage is illustrated by the notes?',
+                 'Organ protection', [['organ protection', 'protection']], 1,
+                 'Both bones shield delicate organs.', [2]),
+        question('What exact identifier labels the skeleton in the diagram?', 'S1', [], 0,
+                 'The diagram identifies the skeleton as S1 or SK1.', [3], mode='exact',
+                 exact_alternates=['SK1']),
+        question('What is the reported total number of bones in an adult skeleton?', '206', [], 0,
+                 'The notes state that an adult skeleton has 206 bones.', [3], mode='numeric',
+                 numeric_value=206),
+    ])
+
+
+def generate_practice(monkeypatch, outputs, on_model_call=None, **kwargs):
+    options = dict(difficulty='hard', focus_types='short_answer,multiple_choice', focus_pages='2,3',
+                   avoid_questions=json.dumps(PRACTICE_MISSES), pages=PRACTICE_PAGES)
+    options.update(kwargs)
+    return generate(monkeypatch, outputs, 'short_answer', on_model_call=on_model_call, **options)
+
+
+def test_five_hard_weak_area_practice_derives_complete_canonical_answers(monkeypatch):
+    payload = practice_fixture()
+    calls = []
+
+    async def record_call():
+        calls.append('model_call')
+
+    result, requests = generate_practice(monkeypatch, [payload], record_call)
+    assert len(requests) == 1 and calls == ['model_call']
+    assert len(result.questions) == 5
+    assert all(q.question_type == 'short_answer' and q.choices == [] and q.correct_index == -1
+               for q in result.questions)
+    assert [q.source_pages for q in result.questions] == [[2], [3], [2], [3], [3]]
+    assert [q.accepted_answers for q in result.questions] == [
+        ['Heart and lungs'], ['Support, protection'], ['Organ protection'], ['S1', 'SK1'], ['206'],
+    ]
+    assert [q.correct_answer for q in result.questions] == [q.accepted_answers[0] for q in result.questions]
+    assert result.questions[0].grading.answer_groups == [['heart'], ['lungs']]
+    assert result.questions[1].grading.answer_groups == [['support'], ['protection']]
+    assert result.questions[0].grading.required_group_count == 2
+    assert result.questions[2].grading.answer_groups == [['organ protection', 'protection']]
+    assert service.get_quiz_validation_errors(result, question_count=5, requested_question_type='short_answer',
+        page_count=3, allowed_page_numbers={1, 2, 3}) == []
+    schema = requests[0]['text']['format']['schema']
+    fields = schema['$defs']['GeneratedPracticeShortAnswerQuestion']['properties']
+    assert {'correct_answer', 'exact_alternate_answers', 'grading'} <= fields.keys()
+    assert not {'choices', 'correct_index', 'accepted_answers'} & fields.keys()
+    assert fields['question_type']['const'] == 'short_answer'
+    grading = schema['$defs']['GeneratedPracticeShortAnswerGradingSpec']['properties']
+    assert set(grading['grading_mode']['enum']) == {'concepts', 'exact', 'numeric'}
+    assert len(json.dumps(payload, separators=(',', ':'))) < len(result.model_dump_json())
+    prompt = requests[0]['input'][0]['content']
+    assert 'exactly 5 questions' in prompt and 'Difficulty: hard' in prompt
+    assert 'Priority source pages:\n2, 3' in prompt
+    assert 'requested question mode takes precedence' in prompt
+    assert 'at least four' in prompt and 'Do not repeat or lightly reword' in prompt
+    assert all(miss in prompt for miss in PRACTICE_MISSES)
+    assert 'exact_alternate_answers to []' in prompt and 'without sentence-final punctuation' in prompt
+    assert 'VALIDATION RETRY' not in prompt
+
+
+@pytest.mark.parametrize('failure,stage', [
+    ('partial', 'validation'), ('cross_group', 'validation'), ('ambiguous_punctuation', 'validation'),
+    ('negation', 'validation'), ('disjunction', 'validation'), ('exclusion', 'validation'),
+    ('repeated_alias', 'validation'), ('extra_prose', 'validation'),
+    ('explicit_partial_alternate', 'expansion'), ('explicit_numeric_alternate', 'expansion'),
+    ('numeric_invalid', 'validation'), ('exact_duplicate', 'validation'), ('blank_exact', 'expansion'),
+    ('wrong_type', 'schema'), ('none', 'schema'), ('unexpected_accepted', 'schema'),
+    ('source', 'validation'), ('duplicate', 'validation'), ('missing', 'schema'),
+])
+def test_weak_area_practice_still_rejects_invalid_generated_answers(monkeypatch, failure, stage):
+    good = practice_fixture()
+    bad = copy.deepcopy(good)
+    first = bad['questions'][0]
+    if failure == 'partial':
+        first['correct_answer'] = 'Only the heart.'
+    elif failure == 'cross_group':
+        first['grading']['answer_groups'].append(['Heart'])
+        first['grading']['required_group_count'] = 3
+    elif failure == 'ambiguous_punctuation':
+        first['correct_answer'] = 'Heart and L.U.N.G.S.'
+    elif failure == 'negation':
+        first['correct_answer'] = 'Heart but not lungs.'
+    elif failure == 'disjunction':
+        first['correct_answer'] = 'Heart or lungs.'
+    elif failure == 'exclusion':
+        first['correct_answer'] = 'Heart without lungs.'
+    elif failure == 'repeated_alias':
+        first['correct_answer'] = 'Heart and heart and lungs.'
+    elif failure == 'extra_prose':
+        first['correct_answer'] = 'The heart and the lungs.'
+    elif failure == 'explicit_partial_alternate':
+        first['exact_alternate_answers'] = ['Heart']
+    elif failure == 'explicit_numeric_alternate':
+        bad['questions'][4]['exact_alternate_answers'] = ['206', '207']
+    elif failure == 'numeric_invalid':
+        bad['questions'][4]['correct_answer'] = '207'
+    elif failure == 'exact_duplicate':
+        bad['questions'][3]['exact_alternate_answers'].append('s1')
+    elif failure == 'blank_exact':
+        bad['questions'][3]['exact_alternate_answers'].append(' ')
+    elif failure == 'wrong_type':
+        first['question_type'] = 'multiple_choice'
+    elif failure == 'none':
+        first['grading']['grading_mode'] = 'none'
+    elif failure == 'unexpected_accepted':
+        first['accepted_answers'] = ['Heart']
+    elif failure == 'source':
+        first['source_pages'] = [4]
+    elif failure == 'duplicate':
+        bad['questions'][1] = copy.deepcopy(first)
+    elif failure == 'missing':
+        del first['grading']
+
+    logs = []
+    calls = []
+
+    async def record_call():
+        calls.append('model_call')
+
+    monkeypatch.setattr(service, 'log_event', lambda event, **fields: logs.append((event, fields)))
+    result, requests = generate_practice(monkeypatch, [bad, good], record_call)
+    assert len(result.questions) == 5 and len(requests) == 2 and calls == ['model_call', 'model_call']
+    assert logs[0][0] == 'quiz_validation_failed' and logs[0][1]['stage'] == stage
+    retry = requests[1]['input'][0]['content']
+    assert 'VALIDATION RETRY' in retry and 'Priority source pages:\n2, 3' in retry
+    assert all(miss in retry for miss in PRACTICE_MISSES)
+    if stage == 'expansion':
+        assert 'Use exact_alternate_answers only for exact grading' in retry
+    calls.clear()
+    with pytest.raises(HTTPException) as error:
+        generate_practice(monkeypatch, [bad], record_call)
+    assert error.value.status_code == 502 and calls == ['model_call', 'model_call']
+
+
+@pytest.mark.parametrize('answer,groups,required,expected', [
+    ('Heart and lungs.', [['heart'], ['lungs']], 2, 'Heart and lungs'),
+    ('Support, protection.', [['support'], ['protection']], 2, 'Support, protection'),
+    ('Support and protection.', [['support'], ['protection']], 2, 'Support and protection'),
+    ('Support, movement, and protection.', [['support'], ['movement'], ['protection']], 3,
+     'Support, movement, and protection'),
+    ('Organ protection.', [['organ protection']], 1, 'Organ protection'),
+    ('Heart and lungs.', [['heart and lungs']], 1, 'Heart and lungs'),
+    ('The heart and the lungs.', [['the heart'], ['the lungs']], 2, 'The heart and the lungs'),
+    ('Heart but not lungs.', [['heart'], ['lungs']], 2, 'Heart but not lungs.'),
+    ('Heart or lungs.', [['heart'], ['lungs']], 2, 'Heart or lungs.'),
+    ('Heart without lungs.', [['heart'], ['lungs']], 2, 'Heart without lungs.'),
+    ('Heart but not lungs.', [['heart but not lungs']], 1, 'Heart but not lungs.'),
+    ('Heart and heart and lungs.', [['heart'], ['lungs']], 2, 'Heart and heart and lungs.'),
+    ('The heart and the lungs.', [['heart'], ['lungs']], 2, 'The heart and the lungs.'),
+    ('Heart and lungs.', [['heart'], ['heart', 'lungs']], 2, 'Heart and lungs.'),
+    ('Only the heart.', [['heart'], ['lungs']], 2, 'Only the heart.'),
+    ('Vitamin D.', [['Vitamin D']], 1, 'Vitamin D.'),
+    ('A protein ATP.', [['ATP']], 1, 'A protein ATP.'),
+    ('GeneName and cells.', [['cells']], 1, 'GeneName and cells.'),
+    ('A 2.5 cm bone.', [['bone']], 1, 'A 2.5 cm bone.'),
+    ('Heart and lungs.', [['heart and lungs.']], 1, 'Heart and lungs.'),
+    ('Two organs', [['two organs']], 1, 'Two organs'),
+])
+def test_practice_period_repair_is_bounded_to_complete_plain_concepts(answer, groups, required, expected):
+    grading = service.ShortAnswerGradingSpec(grading_version=2, grading_mode='concepts',
+        answer_groups=groups, required_group_count=required, numeric_value=0, numeric_tolerance=0, numeric_unit='')
+    assert service._practice_concept_answer(answer, grading) == expected
 
 
 def test_mixed_balance_is_guidance_not_new_validation_rule(monkeypatch):
