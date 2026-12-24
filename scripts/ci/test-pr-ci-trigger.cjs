@@ -43,6 +43,7 @@ for (const [workflow, job, confirmation] of [
   ['lightsail-database-migrations', 'migrate'],
   ['lightsail-frontend-hotfix', 'deploy'],
   ['lightsail-manual-control', 'control'],
+  ['lightsail-mixed-quiz', 'operate'],
   ['lightsail-openai-key-rotation', 'rotate', 'rotate-production-openai-key'],
   ['lightsail-production-quiz-e2e', 'production-e2e'],
   ['lightsail-ssh-host-trust-probe', 'probe'],
@@ -79,6 +80,19 @@ for (const [workflow, job, confirmation] of [
     if (workflow === 'lightsail-manual-control') {
       assert.match(header, /^        default: select-operation$/m)
       expected.push("(inputs.operation == 'stop' || inputs.operation == 'start')")
+    }
+    if (workflow === 'lightsail-mixed-quiz') {
+      assert.doesNotMatch(header, /^  push:$/m)
+      assert.match(header, /^        default: inspect$/m)
+      assert.match(header, /^      confirmation:\n        description: .+\n        required: true\n        type: string\n\npermissions:/m)
+      assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
+      const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
+      assert.ok(beforeAws.length < section.length)
+      assert.match(beforeAws, /^          ref: d6f39d60a339aa38c9b2ada17b38e47fd592de87$/m)
+      assert.match(beforeAws, /from scripts\.production\.lightsail\.mixed_quiz import reviewed_request; reviewed_request\(\)/)
+      const modes = ['inspect', 'apply', 'rollback'].map(mode =>
+        `(inputs.mode == '${mode}' && inputs.confirmation == '${mode}-mixed-quiz')`)
+      expected.push('(' + modes.join(' || ') + ')')
     }
     if (confirmation) {
       if (workflow === 'desktop-native-client-registration') {

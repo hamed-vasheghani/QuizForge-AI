@@ -1,0 +1,568 @@
+"""Bounded root-only transaction for the reviewed Mixed quiz service correction.
+
+The controller supplies the exact reviewed source via SSH stdin. The transaction
+never requests provider generation, changes billing/credentials, or pulls an
+image. The pre-existing pricing bind is required, not replaced. An immutable
+private backup allows explicit rollback only while the exact original release
+and the resulting compose configuration remain in scope.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import tempfile
+import time
+
+try:
+    import rotate_openai_key_remote as host
+except ModuleNotFoundError:
+    from . import rotate_openai_key_remote as host
+
+RELEASE = "84460039f45557c48cec0baf79e9e961ab96af23"
+API_DIGEST = "sha256:6c909a57b3669f7c0c366f24bfb7c0898e045b386b9180e4bdfec9e47ec9da80"
+GUARD_DIGEST = "sha256:268f4bcbe7f25107dfcff2f6b03ca7bf74bacbc88968325eefffb6f0fa679417"
+ORIGINAL_SHA = "a21011a1bd277b2b7a3c860cc3fad81331579c73898bab741a9c3643b03325b1"
+PATCH_SHA = "ea4c1121adbafe73cfacea68cde6476717a8d9251ba98117715821d75daa6444"
+PRICING_SHA = "3e6ce7074372d9f47de04edbe6efbf67d5668cee5eb252b44e0c2b6fa3073c32"
+PATCH_DIR = Path("/opt/quizforge/mixed-quiz-hotfix-725")
+PRICE_FILE = Path("/opt/quizforge/pricing-hotfix-2026-12-18/generation_costs.py")
+API_FILES = (Path("/etc/quizforge/api.env"), Path("/etc/quizforge/web-push-public.env"))
+API_VOLUMES = [
+    "/etc/quizforge/db-ca.pem:/run/quizforge/db-ca.pem:ro",
+    "/var/lib/quizforge/pdf-jobs:/var/lib/quizforge/pdf-jobs",
+]
+GUARD_VOLUMES = [
+    "/etc/quizforge/db-ca.pem:/run/quizforge/db-ca.pem:ro",
+    f"{PRICE_FILE}:/app/generation_costs.py:ro",
+]
+API_COMMAND = ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000",
+               "--workers", "1", "--no-access-log", "--no-proxy-headers"]
+PEERS = ("identity", "db", "redis", "web")
+ROOT_OWNER = (0, 0)
+MAX_PRIVATE_FILE = 262144
+RELEASE_REFUSED, STORAGE_REFUSED, PROTECTED_REFUSED, API_REFUSED, GUARD_REFUSED, HEALTH_REFUSED = range(51, 57)
+
+# The API smoke check is entirely local and does not use the SDK or the DB.
+# Verify the imported module (not merely the presence of a file) and exercise a
+# synthetic short-answer variant. The original source has no normalization.
+SOURCE_CHECK = r"""
+from pathlib import Path
+import hashlib,sys
+if not __debug__: sys.exit(1)
+import quiz_service as q
+path = Path("/app/quiz_service.py")
+assert Path(q.__file__).resolve() == path
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+assert digest == sys.stdin.buffer.read(64).decode("ascii")
+assert callable(q.generate_quiz_from_pages)
+assert "SHORT ANSWER GRADING RUBRIC" in q.question_mode_instructions("mixed")
+if digest == "ea4c1121adbafe73cfacea68cde6476717a8d9251ba98117715821d75daa6444":
+    assert "accepted_answers must be [correct_answer]" in q.question_mode_instructions("mixed")
+    questions=[]
+    for i in range(5):
+        questions.extend([
+            q.GeneratedChoiceQuestion(question_type="multiple_choice",question=f"Which term {i}?",
+                choices=["Cell","Tissue","Organ","System"],correct_index=0,explanation="Synthetic.",source_pages=[1]),
+            q.GeneratedChoiceQuestion(question_type="true_false",question=f"Statement {i}?",
+                choices=["True","False"],correct_index=0,explanation="Synthetic.",source_pages=[1]),
+            q.GeneratedShortAnswerQuestion(question_type="short_answer",question=f"Which immunity {i}?",
+                choices=[],correct_index=-1,correct_answer="Cell-mediated immunity",
+                accepted_answers=["cell mediated immunity","Cell-mediated immunity","CMI"],
+                grading=q.ShortAnswerGradingSpec(grading_version=2,grading_mode="concepts",
+                    answer_groups=[["cell-mediated immunity","CMI"]],required_group_count=1,
+                    numeric_value=0,numeric_tolerance=0,numeric_unit=""),
+                explanation="Synthetic check.",source_pages=[1]),
+        ])
+    quiz=q.expand_generated_quiz(q.GeneratedQuiz(title="Synthetic hard mixed check",questions=questions))
+    q._remove_redundant_concept_variants(quiz)
+    assert len(quiz.questions)==15
+    assert all(question.accepted_answers==["Cell-mediated immunity","CMI"]
+               for question in quiz.questions if question.question_type=="short_answer")
+    assert not q.get_quiz_validation_errors(quiz,question_count=15,
+                    requested_question_type="mixed",page_count=1)
+"""
+PRICE_CHECK = r"""
+from pathlib import Path
+import hashlib,sys
+if not __debug__: sys.exit(1)
+path=Path("/app/generation_costs.py")
+assert hashlib.sha256(path.read_bytes()).hexdigest()==sys.stdin.buffer.read(64).decode("ascii")
+"""
+
+
+@dataclass(frozen=True)
+class FileState:
+    inode: tuple[int, int]
+    owner: tuple[int, int]
+    mode: int
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Store:
+    before: bytes
+    after: bytes
+    owner: tuple[int, int]
+    mode: int
+    files: tuple[FileState, ...]
+
+
+@dataclass(frozen=True)
+class Live:
+    compose: FileState
+    ids: dict[str, str]
+    api_image: bytes
+    guard_image: bytes
+    protected: tuple
+    store: Store | None
+    patched: bool
+
+
+def digest(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def read_file(path: Path, *, limit: int = MAX_PRIVATE_FILE) -> FileState:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        host.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        raw = file.read(limit + 1)
+        host.require(0 < len(raw) <= limit)
+        return FileState((info.st_dev, info.st_ino), (info.st_uid, info.st_gid),
+                         stat.S_IMODE(info.st_mode), raw)
+
+
+def private(path: Path, mode: int) -> FileState:
+    value = read_file(path)
+    host.require(value.owner == ROOT_OWNER and value.mode == mode)
+    return value
+
+
+def parse_compose(raw: bytes) -> dict:
+    def unique(pairs):
+        value = dict(pairs)
+        host.require(len(value) == len(pairs))
+        return value
+    stack = json.loads(raw, object_pairs_hook=unique)
+    host.require(isinstance(stack, dict))
+    return stack
+
+
+def bind() -> str:
+    return f"{PATCH_DIR / 'quiz_service.py'}:/app/quiz_service.py:ro"
+
+
+def compose_contract(raw: bytes, patched: bool) -> dict:
+    stack = parse_compose(raw)
+    services = stack["services"]
+    api, guard = services["api"], services["guard"]
+    host.require(stack["name"] == "quizforge-production"
+                 and host.IMAGE_RE.fullmatch(api["image"]) is not None
+                 and api["image"].endswith("@" + API_DIGEST)
+                 and host.IMAGE_RE.fullmatch(guard["image"]) is not None
+                 and guard["image"].endswith("@" + GUARD_DIGEST)
+                 and api["image"].split("@")[0] == guard["image"].split("@")[0]
+                 and api["command"] == API_COMMAND
+                 and "entrypoint" not in api and "working_dir" not in api
+                 and api["env_file"] == [{"path": str(path), "format": "raw"} for path in API_FILES]
+                 and api["environment"]["OPENAI_API_KEY"] == "production-budget-guard"
+                 and api["environment"]["OPENAI_BASE_URL"] == "http://127.0.0.1:8002/v1"
+                 and api["volumes"] == API_VOLUMES + ([bind()] if patched else [])
+                 and guard["volumes"] == GUARD_VOLUMES
+                 and guard["network_mode"] == "service:api")
+    # Never introduce a mount into the other consumers of the API image.
+    host.require(all(str(PATCH_DIR) not in json.dumps(value) for name, value in services.items() if name != "api"))
+    return stack
+
+
+def patched_compose(before: bytes) -> bytes:
+    stack = compose_contract(before, False)
+    stack["services"]["api"]["volumes"].append(bind())
+    return (json.dumps(stack, indent=2) + "\n").encode("utf-8")
+
+
+def compose_state() -> FileState:
+    release, raw = host.release_snapshot()
+    host.require(release == host.RELEASES / RELEASE)
+    current = read_file(host.COMPOSE)
+    # The previous promotion/administrative pricing patch may leave the
+    # original compose file with deploy-user (1001) ownership. Preserve it.
+    host.require(current.data == raw and current.mode == 0o600
+                 and current.owner in (ROOT_OWNER, (1001, 1001)))
+    return current
+
+
+def protected_files() -> tuple:
+    # In-memory snapshots only; never store credential contents in the patch
+    # directory. Keep existing price file exactly as deployed.
+    host.private_dir()
+    guard_env = host.private_file()
+    api_env = tuple(private(path, 0o600) for path in API_FILES)
+    pricing = private(PRICE_FILE, 0o444)
+    host.require(digest(pricing.data) == PRICING_SHA)
+    return guard_env, api_env, pricing
+
+
+def manifest(before: bytes, after: bytes, owner: tuple[int, int], mode: int) -> dict:
+    return {"schema": 1, "release": RELEASE, "patch_sha256": PATCH_SHA,
+            "before_sha256": digest(before), "after_sha256": digest(after),
+            "owner": list(owner), "mode": mode}
+
+
+def read_store() -> Store | None:
+    if not os.path.lexists(PATCH_DIR):
+        return None
+    info = PATCH_DIR.lstat()
+    host.require(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) == ROOT_OWNER
+                 and stat.S_IMODE(info.st_mode) == 0o700)
+    host.require({path.name for path in PATCH_DIR.iterdir()} ==
+                 {"quiz_service.py", "compose.before.json", "manifest.json"})
+    source = private(PATCH_DIR / "quiz_service.py", 0o444)
+    before = private(PATCH_DIR / "compose.before.json", 0o600)
+    metadata = private(PATCH_DIR / "manifest.json", 0o600)
+    host.require(digest(source.data) == PATCH_SHA)
+    value = json.loads(metadata.data)
+    owner, mode = tuple(value["owner"]), value["mode"]
+    host.require(owner in (ROOT_OWNER, (1001, 1001)) and mode == 0o600)
+    after = patched_compose(before.data)
+    host.require(value == manifest(before.data, after, owner, mode))
+    return Store(before.data, after, owner, mode, (source, before, metadata))
+
+
+def fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_new(path: Path, data: bytes, mode: int) -> None:
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "wb") as file:
+        os.fchmod(file.fileno(), mode)
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def create_store(original: FileState, payload: bytes) -> Store:
+    host.require(not os.path.lexists(PATCH_DIR) and digest(payload) == PATCH_SHA)
+    # Prepare privately; publish one complete directory rather than expose a
+    # partially written bind/backup. The shared host lock covers this rename.
+    with tempfile.TemporaryDirectory(prefix=".mixed-hotfix-", dir=PATCH_DIR.parent) as tmp:
+        stage = Path(tmp) / "complete"
+        stage.mkdir(mode=0o700)
+        after = patched_compose(original.data)
+        write_new(stage / "quiz_service.py", payload, 0o444)
+        write_new(stage / "compose.before.json", original.data, 0o600)
+        write_new(stage / "manifest.json", (json.dumps(manifest(
+            original.data, after, original.owner, original.mode)) + "\n").encode(), 0o600)
+        fsync_dir(stage)
+        host.require(not os.path.lexists(PATCH_DIR) and compose_state() == original)
+        os.rename(stage, PATCH_DIR)
+        fsync_dir(PATCH_DIR.parent)
+    store = read_store()
+    host.require(store is not None)
+    return store
+
+
+def replace_compose(expected: FileState, data: bytes, installed: list[FileState]) -> None:
+    # Replace the real release's compose file, not the current directory link.
+    release_file = host.RELEASES / RELEASE / "compose.json"
+    fd, name = tempfile.mkstemp(prefix=".mixed-compose-", dir=release_file.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchown(stream.fileno(), *expected.owner)
+            os.fchmod(stream.fileno(), expected.mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            info = os.fstat(stream.fileno())
+        installed.append(FileState((info.st_dev, info.st_ino), expected.owner, expected.mode, data))
+        host.require(compose_state() == expected)
+        os.replace(name, release_file)
+        fsync_dir(release_file.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def state_mode(compose: FileState, store: Store | None) -> bool:
+    if store is None:
+        compose_contract(compose.data, False)
+        return False
+    host.require(compose.owner == store.owner and compose.mode == store.mode)
+    if compose.data == store.before:
+        return False
+    host.require(compose.data == store.after)
+    compose_contract(compose.data, True)
+    return True
+
+
+def all_ids(*, allow_missing_changed: bool = False) -> dict[str, str]:
+    ids = {}
+    for name in host.SERVICES:
+        raw = host.compose("ps", "-q", name, capture=True).stdout.strip()
+        host.require(host.ID_RE.fullmatch(raw) is not None or
+                     (allow_missing_changed and name in ("api", "guard") and not raw))
+        ids[name] = raw.decode("ascii")
+    return ids
+
+
+def check_local_image(reference: str, cid: str | None = None) -> bytes:
+    result = host.run("docker", "image", "inspect", "--format", "{{.Id}}",
+                      reference, capture=True).stdout.strip()
+    host.require(re.fullmatch(rb"sha256:[0-9a-f]{64}", result) is not None)
+    if cid is not None:
+        found = host.run("docker", "inspect", "--format", "{{.Config.Image}}",
+                         cid, capture=True).stdout.strip()
+        host.require(found == reference.encode("ascii") and host.image_id(cid) == result)
+    return result
+
+
+def env_assignments(raw: bytes) -> dict[bytes, bytes]:
+    result = {}
+    for line in raw.split(b"\n"):
+        if not line or line.startswith(b"#"):
+            continue
+        key, separator, value = line.partition(b"=")
+        host.require(separator == b"=" and re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*", key)
+                     is not None and key not in result and b"\0" not in value and b"\r" not in value)
+        result[key] = value
+    return result
+
+
+def api_check(stack: dict, cid: str, api_env: tuple[FileState, ...], patched: bool) -> bytes:
+    api = stack["services"]["api"]
+    image = check_local_image(api["image"], cid)
+    command = host.run("docker", "inspect", "--format", "{{json .Config.Cmd}}",
+                       cid, capture=True).stdout
+    host.require(json.loads(command) == API_COMMAND)
+    env = {}
+    for file in api_env:
+        env.update(env_assignments(file.data))
+    for key, value in api["environment"].items():
+        host.require(isinstance(key, str) and isinstance(value, str)
+                     and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) is not None
+                     and not any(c in value for c in ("\n", "\r", "\0")))
+        env[key.encode()] = value.encode()
+    raw = b"\n".join(key + b"=" + value for key, value in env.items())
+    host.require(0 < len(raw) <= 65536)
+    host.matches(cid, raw)
+    expected = {(spec.split(":")[0], spec.split(":")[1], not spec.endswith(":ro"))
+                for spec in api["volumes"]}
+    mounts = json.loads(host.run("docker", "inspect", "--format", "{{json .Mounts}}",
+                                cid, capture=True).stdout)
+    actual = [(mount["Source"], mount["Destination"], mount["RW"])
+              for mount in mounts if mount["Type"] != "tmpfs" and mount["Type"] == "bind"]
+    host.require(all(mount["Type"] in ("bind", "tmpfs") for mount in mounts)
+                 and len(actual) == len(expected) and set(actual) == expected)
+    host.exec_python(cid, SOURCE_CHECK, data=(PATCH_SHA if patched else ORIGINAL_SHA).encode())
+    return image
+
+
+@contextmanager
+def phase(code: int):
+    # A small fixed diagnostic protocol; never pass exceptions/command output
+    # across the SSH boundary. Used before mutation and for local verification.
+    try:
+        yield
+    except Exception:
+        raise host.Refused(code) from None
+
+
+def readiness(api: str, *, probe_http: bool) -> None:
+    with phase(HEALTH_REFUSED):
+        host.gateway_ready(api)
+        if probe_http:
+            # Local HTTPS only. Inspect skips this HTTP probe so instrumentation
+            # cannot increment request metrics.
+            health = host.run("curl", "--noproxy", "*", "--fail", "--silent", "--max-time", "4",
+                              "--resolve", "api.quizfromnotes.com:443:127.0.0.1",
+                              "--output", "/dev/null", "--write-out", "%{http_code}",
+                              "https://api.quizfromnotes.com/api/health", capture=True).stdout
+            host.require(health == b"200")
+
+
+def verify_runtime(compose: FileState, ids: dict[str, str], protected: tuple,
+                   patched: bool, *, check_ready: bool = True) -> tuple[bytes, bytes]:
+    with phase(RELEASE_REFUSED):
+        stack = compose_contract(compose.data, patched)
+        host.check_active()
+        for name in PEERS:
+            host.require(bool(ids[name]))
+            host.check_container(ids[name])
+    guard_env, api_env, _pricing = protected
+    with phase(API_REFUSED):
+        host.require(bool(ids["api"]))
+        host.check_container(ids["api"])
+        api_image = api_check(stack, ids["api"], api_env, patched)
+    with phase(GUARD_REFUSED):
+        host.require(bool(ids["guard"]))
+        host.check_container(ids["guard"])
+        guard_image = host.image_id(ids["guard"])
+        host.verify_guard_config((host.RELEASES / RELEASE, compose.data), ids["guard"], guard_image)
+        host.matches(ids["guard"], guard_env[1])
+        network = host.run("docker", "inspect", "--format", "{{.HostConfig.NetworkMode}}",
+                           ids["guard"], capture=True).stdout.strip()
+        host.require(network == ("container:" + ids["api"]).encode())
+        host.exec_python(ids["guard"], PRICE_CHECK, data=PRICING_SHA.encode())
+    if check_ready:
+        readiness(ids["api"], probe_http=False)
+    return api_image, guard_image
+
+
+def preflight() -> Live:
+    with phase(RELEASE_REFUSED):
+        compose = compose_state()
+        ids = all_ids()
+    with phase(STORAGE_REFUSED):
+        store = read_store()
+        patched = state_mode(compose, store)
+    with phase(PROTECTED_REFUSED):
+        protected = protected_files()
+    images = verify_runtime(compose, ids, protected, patched)
+    with phase(RELEASE_REFUSED):
+        host.require(compose_state() == compose and all_ids() == ids)
+    with phase(STORAGE_REFUSED):
+        host.require(read_store() == store)
+    with phase(PROTECTED_REFUSED):
+        host.require(protected_files() == protected)
+    return Live(compose, ids, *images, protected, store, patched)
+
+
+def same_peers(before: Live, now: dict[str, str]) -> None:
+    host.require(all(now[name] == before.ids[name] for name in PEERS))
+
+
+def unchanged(before: Live, compose: FileState, store: Store, *, changed: bool) -> None:
+    host.require(compose_state() == compose and read_store() == store
+                 and protected_files() == before.protected)
+    stack = compose_contract(compose.data, state_mode(compose, store))
+    host.require(check_local_image(stack["services"]["api"]["image"]) == before.api_image
+                 and check_local_image(stack["services"]["guard"]["image"]) == before.guard_image)
+    now = all_ids(allow_missing_changed=changed)
+    same_peers(before, now)
+    if not changed:
+        host.require(now == before.ids)
+
+
+def recreate(before: Live, compose: FileState, store: Store) -> None:
+    # Remove only the old guard container before replacing its namespace owner;
+    # otherwise Docker may refuse to remove an API referenced by the guard.
+    # Guard's env/price files are not removed; no named volumes are removed.
+    unchanged(before, compose, store, changed=True)
+    host.compose("stop", "-t", "12", "guard", timeout=25)
+    host.compose("rm", "--force", "guard", timeout=20)
+    unchanged(before, compose, store, changed=True)
+    args = ("up", "-d", "--no-deps", "--force-recreate", "--pull", "never", "--no-build", "--wait")
+    host.compose(*args, "--wait-timeout", "65", "api", timeout=85)
+    unchanged(before, compose, store, changed=True)
+    host.compose(*args, "--wait-timeout", "25", "guard", timeout=45)
+
+
+def verify_change(before: Live, compose: FileState, store: Store) -> None:
+    unchanged(before, compose, store, changed=True)
+    ids = all_ids()
+    same_peers(before, ids)
+    host.require(all(ids[name] != before.ids[name] for name in ("api", "guard")))
+    images = verify_runtime(compose, ids, before.protected, state_mode(compose, store),
+                            check_ready=False)
+    host.require(images == (before.api_image, before.guard_image))
+    # Guard has no Compose healthcheck: running does not imply its socket has
+    # bound. Retry only those local probes, never an observed configuration,
+    # credential, image, or container change.
+    for attempt in range(6):
+        unchanged(before, compose, store, changed=True)
+        host.require(all_ids() == ids)
+        try:
+            readiness(ids["api"], probe_http=True)
+            break
+        except host.Refused:
+            if attempt == 5:
+                raise
+            time.sleep(2)
+    unchanged(before, compose, store, changed=True)
+    host.require(all_ids() == ids)
+
+
+def transaction(mode: str, payload: bytes) -> int:
+    before = preflight()
+    if mode == "inspect" or (mode == "apply" and before.patched) or (mode == "rollback" and not before.patched):
+        return 0
+    store = before.store
+    if store is None:
+        host.require(mode == "apply")
+        store = create_store(before.compose, payload)
+    target = store.after if mode == "apply" else store.before
+    installed: list[FileState] = []
+    try:
+        unchanged(before, before.compose, store, changed=False)
+        replace_compose(before.compose, target, installed)
+        host.require(compose_state() == installed[0])
+        recreate(before, installed[0], store)
+        verify_change(before, installed[0], store)
+        return 0
+    except BaseException:
+        try:
+            current = compose_state()
+            if current == before.compose:
+                unchanged(before, current, store, changed=False)
+                return host.PREFLIGHT
+            # Never restore over an unrelated file/release/credential change.
+            host.require(bool(installed) and current == installed[0])
+            unchanged(before, current, store, changed=True)
+            restored: list[FileState] = []
+            replace_compose(current, before.compose.data, restored)
+            recreate(before, restored[0], store)
+            verify_change(before, restored[0], store)
+            return host.ROLLED_BACK
+        except BaseException:
+            return host.UNCERTAIN
+
+
+@contextmanager
+def lock(mode: str):
+    host.private_dir()
+    # Inspect creates no file. The GitHub concurrency group also serializes
+    # promotion and rotation; an administrator ignoring this lock can race.
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if mode != "inspect":
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(host.LOCK, flags, 0o600)
+    except FileNotFoundError:
+        host.require(mode == "inspect")
+        yield
+        return
+    try:
+        info = os.fstat(fd)
+        host.require(stat.S_ISREG(info.st_mode) and (info.st_uid, info.st_gid) == ROOT_OWNER
+                     and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def main(mode: str, payload: bytes) -> int:
+    try:
+        host.require(os.geteuid() == 0 and mode in ("inspect", "apply", "rollback")
+                     and isinstance(payload, bytes) and digest(payload) == PATCH_SHA)
+        for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, host.stop)
+        with lock(mode):
+            return transaction(mode, payload)
+    except host.Refused as error:
+        return error.code
+    except BaseException:
+        return host.PREFLIGHT
