@@ -46,6 +46,12 @@ FAILURES = {
 
 def confirmed_mode() -> str:
     require_manual_dispatch()
+    # Only the repository owner's first manual dispatch may reach AWS. The
+    # typed phrase confirms the operation, it does not confer permissions.
+    if (os.environ.get("GITHUB_ACTOR_ID") != "148009407"
+            or os.environ.get("GITHUB_ACTOR") != "hamed-vasheghani"
+            or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "hamed-vasheghani"):
+        raise ValueError("Owner dispatch required")
     mode = os.environ.get("MIXED_QUIZ_MODE")
     if mode not in MODES or os.environ.get("MIXED_QUIZ_CONFIRMATION") != f"{mode}-mixed-quiz":
         raise ValueError("Explicit mode-specific confirmation required")

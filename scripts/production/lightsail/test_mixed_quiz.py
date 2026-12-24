@@ -30,6 +30,9 @@ class ControllerTests(unittest.TestCase):
             "GITHUB_REPOSITORY": "hamed-vasheghani/QuizForge-AI",
             "GITHUB_REPOSITORY_ID": "1307099196",
             "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_ACTOR_ID": "148009407",
+            "GITHUB_ACTOR": "hamed-vasheghani",
+            "GITHUB_TRIGGERING_ACTOR": "hamed-vasheghani",
             "MIXED_QUIZ_MODE": "inspect",
             "MIXED_QUIZ_CONFIRMATION": "inspect-mixed-quiz",
             "LIGHTSAIL_ADMIN_IPV4_CIDR": self.ADMIN,
@@ -73,6 +76,8 @@ class ControllerTests(unittest.TestCase):
     def test_invalid_dispatch_before_aws(self):
         for name, value in (("GITHUB_REF", "refs/heads/topic"), ("GITHUB_RUN_ATTEMPT", "2"),
                             ("GITHUB_REPOSITORY_ID", "123"), ("GITHUB_REPOSITORY", "other/QuizForge-AI"),
+                            ("GITHUB_ACTOR_ID", "123"), ("GITHUB_ACTOR", "other"),
+                            ("GITHUB_TRIGGERING_ACTOR", "other"),
                             ("GITHUB_EVENT_NAME", "pull_request"), ("MIXED_QUIZ_MODE", "apply"),
                             ("MIXED_QUIZ_CONFIRMATION", "apply-mixed-quiz")):
             with self.subTest(name=name), patch.dict(os.environ, {name: value}):
@@ -219,6 +224,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("id-token: write", validation)
         for line in ("github.event_name == 'workflow_dispatch'", "github.ref == 'refs/heads/main'",
                      "github.repository == 'hamed-vasheghani/QuizForge-AI'", "github.repository_id == '1307099196'",
+                     "github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'",
                      "github.run_attempt == 1", "group: quizforge-permanent-existing-release-promotion",
                      "ref: d6f39d60a339aa38c9b2ada17b38e47fd592de87", "sparse-checkout: /backend/quiz_service.py"):
             self.assertIn(line, operation)
@@ -227,6 +233,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(operation.index("reviewed_request()"), operation.index("configure-aws-credentials"))
         policy = json.loads(operation.split("inline-session-policy: >-")[1].split("\n      - name:")[0])
         self.assertEqual(len(policy["Statement"]), 1)
+        self.assertEqual(policy["Statement"][0]["Effect"], "Allow")
+        self.assertEqual(set(policy["Statement"][0]), {"Effect", "Resource", "Action"})
         self.assertEqual(set(policy["Statement"][0]["Action"]), {
             "lightsail:GetInstance", "lightsail:GetStaticIp", "lightsail:GetInstancePortStates",
             "lightsail:OpenInstancePublicPorts", "lightsail:CloseInstancePublicPorts", "lightsail:GetInstanceAccessDetails",

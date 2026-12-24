@@ -161,25 +161,97 @@ def bind() -> str:
     return f"{PATCH_DIR / 'quiz_service.py'}:/app/quiz_service.py:ro"
 
 
+def canonical_service(image: str, memory: int) -> dict:
+    # Exact common service settings from the pinned release's render.py.
+    # Recreating a service against any stale, unapplied setting is unsafe.
+    return {
+        "image": image, "user": "10001:10001", "read_only": True,
+        "restart": "unless-stopped", "init": True, "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"], "pids_limit": 96,
+        "mem_limit": f"{memory}m", "memswap_limit": f"{memory}m",
+        "cgroup_parent": "quizforge.slice",
+        "tmpfs": ["/tmp:size=32m,mode=1777,noexec,nosuid,nodev"],
+        "logging": {"driver": "local", "options": {"max-size": "5m", "max-file": "2"}},
+    }
+
+
+def canonical_api_env(observed: dict) -> dict:
+    # The production Cognito IDs are deployment-specific public settings.
+    # Accept only the renderer's known dynamic fields in their expected form;
+    # api_check also proves the chosen values already match the running API.
+    pool = observed["COGNITO_USER_POOL_ID"]
+    client = observed["COGNITO_CLIENT_ID"]
+    host.require(isinstance(pool, str) and re.fullmatch(r"ca-central-1_[A-Za-z0-9]{1,64}", pool) is not None
+                 and isinstance(client, str) and re.fullmatch(r"[a-z0-9]{1,128}", client) is not None)
+    value = {
+        "AUTH_PROVIDER": "cognito", "COGNITO_USER_POOL_ID": pool, "COGNITO_CLIENT_ID": client,
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "HISTORY_DB_HOST": "db.quizforge.internal", "HISTORY_DB_NAME": "quizforge",
+        "HISTORY_DB_USER": "quizforge_app", "HISTORY_DB_POOL_SIZE": "1",
+        "HISTORY_DB_SSLROOTCERT": "/run/quizforge/db-ca.pem",
+        "HISTORY_BACKEND": "postgres", "ALLOWED_ORIGINS": "https://quizfromnotes.com",
+        "REDIS_URL": "redis://redis:6379/0", "OPENAI_API_KEY": "production-budget-guard",
+        "OPENAI_BASE_URL": "http://127.0.0.1:8002/v1", "PDF_PROCESS_ISOLATION": "true",
+        "PDF_BACKGROUND_JOBS": "true", "PDF_JOB_DIR": "/var/lib/quizforge/pdf-jobs",
+        "OMP_THREAD_LIMIT": "1",
+    }
+    if "COGNITO_DESKTOP_CLIENT_ID" in observed:
+        desktop = observed["COGNITO_DESKTOP_CLIENT_ID"]
+        host.require(isinstance(desktop, str) and re.fullmatch(r"[a-z0-9]{1,128}", desktop) is not None
+                     and desktop != client)
+        value["COGNITO_DESKTOP_CLIENT_ID"] = desktop
+    return value
+
+
+def canonical_api(api: dict, patched: bool) -> dict:
+    return canonical_service(api["image"], 704) | {
+        "command": API_COMMAND,
+        "environment": canonical_api_env(api["environment"]),
+        "env_file": [{"path": str(path), "format": "raw"} for path in API_FILES],
+        "ports": ["127.0.0.1:8000:8000"],
+        "volumes": API_VOLUMES + ([bind()] if patched else []),
+        "depends_on": {"db": {"condition": "service_healthy"},
+                       "redis": {"condition": "service_healthy"}},
+        "healthcheck": {"test": ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',8000),2).close()"],
+                        "interval": "30s", "timeout": "5s", "retries": 3},
+    }
+
+
+def canonical_guard(guard: dict) -> dict:
+    return canonical_service(guard["image"], 96) | {
+        "network_mode": "service:api", "command": ["python", "generation_guard.py"],
+        "env_file": [{"path": str(host.TARGET), "format": "raw"}],
+        "environment": {"PGHOST": "db.quizforge.internal", "PGDATABASE": "quizforge",
+                        "PGUSER": "quizforge_generation", "PGSSLROOTCERT": "/run/quizforge/db-ca.pem",
+                        "PRODUCTION_DATABASE_TARGET": "lightsail", "AWS_EC2_METADATA_DISABLED": "true"},
+        "volumes": GUARD_VOLUMES,
+        "depends_on": {"api": {"condition": "service_healthy", "restart": True}},
+    }
+
+
+def same_config(observed: dict, expected: dict) -> bool:
+    # Dict equality alone treats True == 1. Compare canonical JSON so no extra
+    # keys, value types, or nested changes can masquerade as the renderer.
+    return json.dumps(observed, sort_keys=True, separators=(",", ":")) == json.dumps(
+        expected, sort_keys=True, separators=(",", ":"))
+
+
 def compose_contract(raw: bytes, patched: bool) -> dict:
     stack = parse_compose(raw)
+    host.require(set(stack) == {"name", "services"} and stack["name"] == "quizforge-production")
     services = stack["services"]
+    host.require(isinstance(services, dict) and set(services) == set(host.SERVICES) | {"notifier"})
     api, guard = services["api"], services["guard"]
-    host.require(stack["name"] == "quizforge-production"
-                 and host.IMAGE_RE.fullmatch(api["image"]) is not None
+    host.require(host.IMAGE_RE.fullmatch(api["image"]) is not None
                  and api["image"].endswith("@" + API_DIGEST)
                  and host.IMAGE_RE.fullmatch(guard["image"]) is not None
                  and guard["image"].endswith("@" + GUARD_DIGEST)
                  and api["image"].split("@")[0] == guard["image"].split("@")[0]
-                 and api["command"] == API_COMMAND
-                 and "entrypoint" not in api and "working_dir" not in api
-                 and api["env_file"] == [{"path": str(path), "format": "raw"} for path in API_FILES]
-                 and api["environment"]["OPENAI_API_KEY"] == "production-budget-guard"
-                 and api["environment"]["OPENAI_BASE_URL"] == "http://127.0.0.1:8002/v1"
-                 and api["volumes"] == API_VOLUMES + ([bind()] if patched else [])
-                 and guard["volumes"] == GUARD_VOLUMES
-                 and guard["network_mode"] == "service:api")
-    # Never introduce a mount into the other consumers of the API image.
+                 and same_config(api, canonical_api(api, patched))
+                 and same_config(guard, canonical_guard(guard)))
+    # The known administrative pricing correction only added its pinned bind.
+    # Frontend correction, notification timer and key rotation do not modify
+    # these services' Compose settings. Never add a mount to another consumer.
     host.require(all(str(PATCH_DIR) not in json.dumps(value) for name, value in services.items() if name != "api"))
     return stack
 
@@ -376,6 +448,10 @@ def phase(code: int):
     # across the SSH boundary. Used before mutation and for local verification.
     try:
         yield
+    except InterruptedError:
+        # A stop signal must reach the transaction's recovery path, even
+        # during a retriable readiness probe.
+        raise
     except Exception:
         raise host.Refused(code) from None
 
@@ -497,7 +573,19 @@ def verify_change(before: Live, compose: FileState, store: Store) -> None:
 
 def transaction(mode: str, payload: bytes) -> int:
     before = preflight()
-    if mode == "inspect" or (mode == "apply" and before.patched) or (mode == "rollback" and not before.patched):
+    if mode == "inspect":
+        return 0
+    if (mode == "apply" and before.patched) or (mode == "rollback" and not before.patched):
+        # An idempotent change is successful only if the service actually
+        # responds over local HTTPS. Unlike inspect, it may update HTTP
+        # instrumentation; no Compose/file changes occur.
+        readiness(before.ids["api"], probe_http=True)
+        with phase(RELEASE_REFUSED):
+            host.require(compose_state() == before.compose and all_ids() == before.ids)
+        with phase(STORAGE_REFUSED):
+            host.require(read_store() == before.store)
+        with phase(PROTECTED_REFUSED):
+            host.require(protected_files() == before.protected)
         return 0
     store = before.store
     if store is None:

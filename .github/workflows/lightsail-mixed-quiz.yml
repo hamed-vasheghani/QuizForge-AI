@@ -60,6 +60,8 @@ jobs:
       github.repository == 'hamed-vasheghani/QuizForge-AI' &&
       github.repository_id == '1307099196' &&
       github.run_attempt == 1 &&
+      github.actor == 'hamed-vasheghani' &&
+      github.triggering_actor == 'hamed-vasheghani' &&
       ((inputs.mode == 'inspect' && inputs.confirmation == 'inspect-mixed-quiz') ||
        (inputs.mode == 'apply' && inputs.confirmation == 'apply-mixed-quiz') ||
        (inputs.mode == 'rollback' && inputs.confirmation == 'rollback-mixed-quiz'))

@@ -22,20 +22,56 @@ PAYLOAD_SHA = remote.digest(PAYLOAD)
 
 
 def original():
-    return {
-        "name": "quizforge-production",
-        "services": {
-            "api": {"image": API_REF, "command": remote.API_COMMAND,
-                    "environment": {"OPENAI_API_KEY": "production-budget-guard",
-                                    "OPENAI_BASE_URL": "http://127.0.0.1:8002/v1"},
-                    "env_file": [{"path": str(path), "format": "raw"} for path in remote.API_FILES],
-                    "volumes": list(remote.API_VOLUMES)},
-            "guard": {"image": GUARD_REF, "network_mode": "service:api",
-                      "volumes": list(remote.GUARD_VOLUMES)},
-            "identity": {"image": API_REF}, "web": {"image": "web"}, "redis": {"image": "redis"},
-            "db": {"image": "db"}, "notifier": {"image": GUARD_REF},
+    # Fixture mirrors the pinned renderer independently of the transaction's
+    # canonical dictionary. Public IDs are synthetic, never production data.
+    def service(image, memory):
+        return {"image": image, "user": "10001:10001", "read_only": True,
+                "restart": "unless-stopped", "init": True, "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"], "pids_limit": 96,
+                "mem_limit": f"{memory}m", "memswap_limit": f"{memory}m",
+                "cgroup_parent": "quizforge.slice",
+                "tmpfs": ["/tmp:size=32m,mode=1777,noexec,nosuid,nodev"],
+                "logging": {"driver": "local", "options": {"max-size": "5m", "max-file": "2"}}}
+    api = service(API_REF, 704) | {
+        "command": ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000",
+                    "--workers", "1", "--no-access-log", "--no-proxy-headers"],
+        "environment": {
+            "AUTH_PROVIDER": "cognito", "COGNITO_USER_POOL_ID": "ca-central-1_SyntheticPool",
+            "COGNITO_CLIENT_ID": "syntheticclient123", "AWS_EC2_METADATA_DISABLED": "true",
+            "HISTORY_DB_HOST": "db.quizforge.internal", "HISTORY_DB_NAME": "quizforge",
+            "HISTORY_DB_USER": "quizforge_app", "HISTORY_DB_POOL_SIZE": "1",
+            "HISTORY_DB_SSLROOTCERT": "/run/quizforge/db-ca.pem", "HISTORY_BACKEND": "postgres",
+            "ALLOWED_ORIGINS": "https://quizfromnotes.com", "REDIS_URL": "redis://redis:6379/0",
+            "OPENAI_API_KEY": "production-budget-guard", "OPENAI_BASE_URL": "http://127.0.0.1:8002/v1",
+            "PDF_PROCESS_ISOLATION": "true", "PDF_BACKGROUND_JOBS": "true",
+            "PDF_JOB_DIR": "/var/lib/quizforge/pdf-jobs", "OMP_THREAD_LIMIT": "1",
         },
+        "env_file": [{"path": "/etc/quizforge/api.env", "format": "raw"},
+                     {"path": "/etc/quizforge/web-push-public.env", "format": "raw"}],
+        "ports": ["127.0.0.1:8000:8000"],
+        "volumes": ["/etc/quizforge/db-ca.pem:/run/quizforge/db-ca.pem:ro",
+                    "/var/lib/quizforge/pdf-jobs:/var/lib/quizforge/pdf-jobs"],
+        "depends_on": {"db": {"condition": "service_healthy"}, "redis": {"condition": "service_healthy"}},
+        "healthcheck": {"test": ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',8000),2).close()"],
+                        "interval": "30s", "timeout": "5s", "retries": 3},
     }
+    guard = service(GUARD_REF, 96) | {
+        "network_mode": "service:api", "command": ["python", "generation_guard.py"],
+        "env_file": [{"path": "/etc/quizforge/generation.env", "format": "raw"}],
+        "environment": {
+            "PGHOST": "db.quizforge.internal", "PGDATABASE": "quizforge",
+            "PGUSER": "quizforge_generation", "PGSSLROOTCERT": "/run/quizforge/db-ca.pem",
+            "PRODUCTION_DATABASE_TARGET": "lightsail", "AWS_EC2_METADATA_DISABLED": "true",
+        },
+        "volumes": ["/etc/quizforge/db-ca.pem:/run/quizforge/db-ca.pem:ro",
+                    "/opt/quizforge/pricing-hotfix-2026-12-18/generation_costs.py:/app/generation_costs.py:ro"],
+        "depends_on": {"api": {"condition": "service_healthy", "restart": True}},
+    }
+    return {"name": "quizforge-production", "services": {
+        "api": api, "guard": guard,
+        "identity": {"image": API_REF}, "web": {"image": "web"}, "redis": {"image": "redis"},
+        "db": {"image": "db"}, "notifier": {"image": GUARD_REF},
+    }}
 
 
 def before_bytes():
@@ -74,6 +110,73 @@ class ConfigurationTests(unittest.TestCase):
                 remote.patched_compose(json.dumps(value).encode())
         with self.assertRaises(remote.host.Refused):
             remote.patched_compose(b'{"name":"wrong","name":"quizforge-production"}')
+
+    def test_refuses_all_unapplied_api_or_guard_config_drift(self):
+        mutations = {
+            "user": "0:0", "read_only": False, "restart": "always", "init": 1,
+            "cap_drop": [], "security_opt": [], "pids_limit": 256, "mem_limit": "128m",
+            "memswap_limit": "256m", "cgroup_parent": "other.slice",
+            "tmpfs": ["/tmp:exec"], "logging": {"driver": "json-file"},
+            "privileged": True, "extra_hosts": ["api.openai.com:192.0.2.1"],
+            "entrypoint": ["sh"], "working_dir": "/tmp", "labels": {"added": "unreviewed"},
+            "devices": ["/dev/null"], "configs": [{"source": "unreviewed"}],
+            "extends": {"service": "identity"},
+        }
+        for name in ("api", "guard"):
+            for key, value in mutations.items():
+                with self.subTest(service=name, field=key):
+                    stack = original()
+                    stack["services"][name][key] = value
+                    with self.assertRaises(remote.host.Refused):
+                        remote.patched_compose(json.dumps(stack).encode())
+            for field in ("security_opt", "cap_drop", "user", "read_only", "init", "logging"):
+                stack = original()
+                del stack["services"][name][field]
+                with self.subTest(service=name, removed=field), self.assertRaises(remote.host.Refused):
+                    remote.patched_compose(json.dumps(stack).encode())
+        for name, key, value in (
+            ("api", "ports", ["0.0.0.0:8000:8000"]),
+            ("api", "healthcheck", {"disable": True}),
+            ("api", "depends_on", {"identity": {"condition": "service_started"}}),
+            ("guard", "depends_on", {"api": {"condition": "service_started"}}),
+            ("guard", "network_mode", "host"),
+            ("guard", "ports", ["8002:8002"]),
+        ):
+            stack = original()
+            stack["services"][name][key] = value
+            with self.subTest(service=name, field=key), self.assertRaises(remote.host.Refused):
+                remote.patched_compose(json.dumps(stack).encode())
+
+    def test_dynamic_public_values_only_and_no_unsupported_compose_keys(self):
+        stack = original()
+        api = stack["services"]["api"]
+        api["environment"]["COGNITO_DESKTOP_CLIENT_ID"] = "syntheticdesktop123"
+        self.assertEqual(remote.compose_contract(json.dumps(stack).encode(), False), stack)
+        for name, key, value in (
+            ("api", "COGNITO_USER_POOL_ID", "us-east-1_foreign"),
+            ("api", "COGNITO_CLIENT_ID", "not-a-client/$"),
+            ("api", "COGNITO_DESKTOP_CLIENT_ID", "syntheticclient123"),
+            ("api", "ALLOWED_ORIGINS", "*"),
+            ("api", "PDF_PROCESS_ISOLATION", "false"),
+            ("api", "HISTORY_DB_USER", "quizforge_owner"),
+            ("api", "REDIS_URL", "redis://other:6379/0"),
+            ("api", "OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            ("guard", "PGUSER", "quizforge_owner"),
+            ("guard", "OPENAI_BASE_URL", "https://example.invalid"),
+        ):
+            drift = original()
+            drift["services"][name]["environment"][key] = value
+            with self.subTest(service=name, environment=key), self.assertRaises(remote.host.Refused):
+                remote.patched_compose(json.dumps(drift).encode())
+        for key in ("include", "networks", "volumes", "secrets", "configs", "x-override"):
+            drift = original()
+            drift[key] = {}
+            with self.subTest(top_level=key), self.assertRaises(remote.host.Refused):
+                remote.patched_compose(json.dumps(drift).encode())
+        drift = original()
+        drift["services"]["extra"] = {}
+        with self.assertRaises(remote.host.Refused):
+            remote.patched_compose(json.dumps(drift).encode())
 
     def test_idempotent_mode_and_exact_drift_refusal(self):
         before = before_state()
@@ -190,15 +293,40 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.replace.call_count, 2)
 
     def test_inspect_and_idempotent_noops_never_mutate(self):
-        self.assertEqual(remote.transaction("inspect", PAYLOAD), 0)
-        self.assertEqual(remote.transaction("rollback", PAYLOAD), 0)
-        self.pre.return_value = remote.Live(self.applied, NEW_IDS, API_IMAGE, GUARD_IMAGE,
-                                           PROTECTED, self.store, True)
-        self.assertEqual(remote.transaction("apply", PAYLOAD), 0)
+        with patch.object(remote, "readiness") as readiness, patch.object(remote, "all_ids", return_value=IDS) as ids, \
+             patch.object(remote, "read_store", return_value=None) as store, \
+             patch.object(remote, "protected_files", return_value=PROTECTED):
+            self.assertEqual(remote.transaction("inspect", PAYLOAD), 0)
+            readiness.assert_not_called()
+            self.assertEqual(remote.transaction("rollback", PAYLOAD), 0)
+            readiness.assert_called_once_with(IDS["api"], probe_http=True)
+            self.pre.return_value = remote.Live(self.applied, NEW_IDS, API_IMAGE, GUARD_IMAGE,
+                                               PROTECTED, self.store, True)
+            self.compose.return_value = self.applied
+            ids.return_value = NEW_IDS
+            store.return_value = self.store
+            self.assertEqual(remote.transaction("apply", PAYLOAD), 0)
+            self.assertEqual(readiness.call_args_list, [call(IDS["api"], probe_http=True),
+                                                        call(NEW_IDS["api"], probe_http=True)])
         self.create.assert_not_called()
         self.replace.assert_not_called()
         self.recreate.assert_not_called()
         self.verify.assert_not_called()
+
+    def test_noop_https_failure_or_state_change_is_refused_without_mutation(self):
+        with patch.object(remote, "readiness", side_effect=remote.host.Refused(remote.HEALTH_REFUSED)):
+            with self.assertRaises(remote.host.Refused) as error:
+                remote.transaction("rollback", PAYLOAD)
+            self.assertEqual(error.exception.code, remote.HEALTH_REFUSED)
+        with patch.object(remote, "readiness"), patch.object(remote, "all_ids", return_value=NEW_IDS):
+            with self.assertRaises(remote.host.Refused) as error:
+                remote.transaction("rollback", PAYLOAD)
+            self.assertEqual(error.exception.code, remote.RELEASE_REFUSED)
+        self.create.assert_not_called()
+        self.replace.assert_not_called()
+        self.recreate.assert_not_called()
+        self.verify.assert_not_called()
+
 
     def test_automatic_rollback_restores_original_after_failed_recreation(self):
         self.recreate.side_effect = (remote.host.Refused(), None)
@@ -252,6 +380,16 @@ class RecreationTests(unittest.TestCase):
             call(*args, "--wait-timeout", "25", "guard", timeout=45),
         ])
         self.assertEqual(unchanged.call_count, 3)
+
+    def test_interrupted_probe_propagates_to_recovery_without_retry(self):
+        with patch.object(remote, "unchanged"), patch.object(remote, "all_ids", return_value=NEW_IDS), \
+             patch.object(remote, "verify_runtime", return_value=(API_IMAGE, GUARD_IMAGE)), \
+             patch.object(remote.host, "gateway_ready", side_effect=InterruptedError) as probe, \
+             patch.object(remote.time, "sleep") as sleep:
+            with self.assertRaises(InterruptedError):
+                remote.verify_change(self.live, self.applied, self.store)
+            probe.assert_called_once()
+            sleep.assert_not_called()
 
     def test_only_readiness_retry_and_no_drift_retries(self):
         with patch.object(remote, "unchanged") as unchanged, patch.object(remote, "all_ids", return_value=NEW_IDS), \

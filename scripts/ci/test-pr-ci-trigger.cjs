@@ -82,6 +82,7 @@ for (const [workflow, job, confirmation] of [
       expected.push("(inputs.operation == 'stop' || inputs.operation == 'start')")
     }
     if (workflow === 'lightsail-mixed-quiz') {
+      expected.push("github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'")
       assert.doesNotMatch(header, /^  push:$/m)
       assert.match(header, /^        default: inspect$/m)
       assert.match(header, /^      confirmation:\n        description: .+\n        required: true\n        type: string\n\npermissions:/m)
