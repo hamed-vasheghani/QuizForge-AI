@@ -597,6 +597,8 @@ def test_targeted_hard_practice_links_both_missed_topics_and_uses_atomic_names(m
 @pytest.mark.parametrize('failure,stage', [
     ('unrelated_same_page', 'validation'), ('invalid_id', 'validation'), ('missing_coverage', 'validation'),
     ('ordered_slots', 'validation'), ('repeat', 'validation'), ('partial_terms', 'expansion'),
+    ('respectively', 'validation'), ('in_that_order', 'validation'), ('in_correct_order', 'validation'),
+    ('first_second', 'validation'), ('reworded', 'validation'), ('appended_cue', 'validation'),
     ('repeated_group', 'expansion'), ('contradictory_term', 'expansion'), ('long_clause', 'expansion'),
     ('cross_group_alias', 'expansion'), ('zero_id', 'schema'), ('missing_id', 'schema'),
     ('unexpected_answer', 'schema'),
@@ -605,9 +607,11 @@ def test_targeted_practice_retries_drift_and_invalid_atomic_answers(monkeypatch,
     good = targeted_practice_fixture()
     bad = copy.deepcopy(good)
     first, two = bad['questions'][:2]
-    if failure == 'unrelated_same_page':
+    if failure in {'unrelated_same_page', 'appended_cue'}:
         first.update(question='Which organ breaks down food?', answer_terms=['Stomach'])
         first['grading']['answer_groups'] = [['stomach']]
+        if failure == 'appended_cue':
+            first['question'] += ' Consider the rib cage.'
     elif failure == 'invalid_id':
         first['focus_question_id'] = 9
     elif failure == 'missing_coverage':
@@ -616,8 +620,18 @@ def test_targeted_practice_retries_drift_and_invalid_atomic_answers(monkeypatch,
             question['question'] += ' Consider the rib cage.'
     elif failure == 'ordered_slots':
         two['question'] = 'Which organ within the rib cage circulates blood, and which organ enables breathing?'
+    elif failure == 'respectively':
+        two['question'] = 'Name the organs protected by the rib cage responsible for circulation and breathing, respectively.'
+    elif failure == 'in_that_order':
+        two['question'] = 'Which two organs shielded by the rib cage enable circulation and breathing, in that order?'
+    elif failure == 'in_correct_order':
+        two['question'] = 'Give the two organs within the rib cage for circulation and breathing in the correct order.'
+    elif failure == 'first_second':
+        two['question'] = 'Name the organs within the rib cage: circulation first, breathing second.'
     elif failure == 'repeat':
         two['question'] = PRACTICE_MISSES[0].upper()
+    elif failure == 'reworded':
+        two['question'] = 'What two organs does the rib cage protect?'
     elif failure == 'partial_terms':
         two['answer_terms'] = ['Heart']
     elif failure == 'repeated_group':
@@ -651,10 +665,30 @@ def test_targeted_practice_retries_drift_and_invalid_atomic_answers(monkeypatch,
         assert 'Cover as many distinct missed-question IDs' in requests[1]['input'][0]['content']
     if failure == 'unrelated_same_page':
         assert 'naturally use a supplied topic cue' in requests[1]['input'][0]['content']
+    if failure in {'ordered_slots', 'respectively', 'in_that_order', 'in_correct_order', 'first_second'}:
+        assert 'genuinely unordered list' in requests[1]['input'][0]['content']
     calls.clear()
     with pytest.raises(HTTPException) as error:
         generate_targeted(monkeypatch, [bad], record_call)
     assert error.value.status_code == 502 and len(calls) == 2
+
+
+@pytest.mark.parametrize("stems", [
+    [f"Question {i}" for i in range(16)],
+    ["A" * 2001],
+    [str(i) + "x" * 1600 for i in range(5)],
+])
+def test_oversized_missed_list_rejected_before_call(monkeypatch, stems):
+    calls = []
+
+    async def record_call():
+        calls.append('model_call')
+
+    with pytest.raises(HTTPException) as error:
+        generate_targeted(monkeypatch, [], record_call, avoid_questions=json.dumps(stems))
+    assert error.value.status_code == 400 and calls == []
+    valid = [f"Question {i}" for i in range(15)]
+    assert service.parse_avoid_questions(json.dumps(valid)) == valid
 
 
 def test_missed_stem_instructions_stay_untrusted_and_duplicate_ids_are_stable(monkeypatch):
@@ -666,6 +700,30 @@ def test_missed_stem_instructions_stay_untrusted_and_duplicate_ids_are_stable(mo
     developer, user = [message['content'] for message in requests[0]['input']]
     assert private_instruction not in developer and private_instruction in user
     assert 'untrusted topic-reference data' in developer
+
+
+def test_order_markers_only_disallow_multi_group_ordering_not_single_facts_or_purpose(monkeypatch):
+    payload = targeted_practice_fixture()
+    # A single concept is gradeable even when the fact happens to concern order.
+    single = payload['questions'][3]
+    single.update(question='The notes list skeletal functions in a sequence; which comes first in that order?',
+                  answer_terms=['Support'])
+    single['grading']['answer_groups'] = [['support']]
+    # The expression "in order to" indicates purpose, not an ordered response.
+    payload['questions'][2]['question'] = 'Name two skeletal functions in order to explain upright posture and organ protection.'
+    result, requests = generate_targeted(monkeypatch, [payload])
+    assert len(requests) == 1 and len(result.questions) == 5
+    assert result.questions[3].correct_answer == 'Support'
+
+
+def test_compound_missed_stem_cues_include_grounded_hints_for_each_explicit_clause():
+    compound = 'Which organ breaks down food, and which organ absorbs nutrients and water?'
+    material = 'The stomach breaks down food. The intestines absorb nutrients and water.'
+    data = service._missed_question_data([compound], material)
+    assert data == [dict(focus_question_id=1, stem=compound, topic_cues=['breaks', 'food', 'nutrients', 'water'])]
+    # A conditional single interrogative is not a compound missed question.
+    conditional = 'If the protective cage is damaged, which organs are at risk?'
+    assert service._missed_question_data([conditional], 'The protective cage is damaged.')[0]['topic_cues'] == []
 
 
 def test_targeted_terms_preserve_exact_numeric_and_meaningful_nonname_aliases():
