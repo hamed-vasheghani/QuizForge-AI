@@ -1,9 +1,9 @@
-"""Bounded root-only transaction for the reviewed Practice Weak Areas correction.
+"""Bounded root-only transaction for the reviewed targeted practice correction.
 
-The controller supplies the exact reviewed source via SSH stdin. The transaction
+The controller supplies three reviewed source files via SSH stdin. The transaction
 never requests provider generation, changes billing/credentials, or pulls an
-image. Preserve the pricing bind and the full #725 backup. A separate private
-backup allows rollback to the exact running #725 configuration.
+image. Preserve the pricing bind and both #725 and #727 backups. A separate
+private backup allows rollback to the exact running #727 configuration.
 """
 from __future__ import annotations
 
@@ -28,11 +28,23 @@ except ModuleNotFoundError:
 RELEASE = "84460039f45557c48cec0baf79e9e961ab96af23"
 API_DIGEST = "sha256:6c909a57b3669f7c0c366f24bfb7c0898e045b386b9180e4bdfec9e47ec9da80"
 GUARD_DIGEST = "sha256:268f4bcbe7f25107dfcff2f6b03ca7bf74bacbc88968325eefffb6f0fa679417"
-ORIGINAL_SHA = "ea4c1121adbafe73cfacea68cde6476717a8d9251ba98117715821d75daa6444"
-PATCH_SHA = "1aa62e18bcdf8f2e8cf43e3aa1e534b4dcac00c3a83b38d95f4d16a2264ce071"
+MIXED_SHA = "ea4c1121adbafe73cfacea68cde6476717a8d9251ba98117715821d75daa6444"
+ORIGINAL_SHAS = {
+    "quiz_service.py": "1aa62e18bcdf8f2e8cf43e3aa1e534b4dcac00c3a83b38d95f4d16a2264ce071",
+    "cache_identity.py": "1bc4cd919685495c3fc60dbc25d9db94e6c7f2dd99ec75aa6444a8782e7e6901",
+    "answer_review.py": "f97b2b3961615dfd503f92bcc163bc2035aa1add80c64c2558db6bd59b497ef1",
+}
+MODULES = tuple(ORIGINAL_SHAS)
+PATCH_SHAS = {
+    "quiz_service.py": "99584ff60f85efc6e4a47460f1c3d4e0e6dec5d74308cd0d5c0a341c4f50d9e4",
+    "cache_identity.py": "86ad636251a6b5392306d00a0f4a936df7aa574c678871dbc0dcc0cd32b7ebbc",
+    "answer_review.py": "7700cb46c6a16771625709221fd518a5f0df91c5c9725ee85c16f4d800407cfb",
+}
+MAX_PAYLOAD = 131072
 PRICING_SHA = "3e6ce7074372d9f47de04edbe6efbf67d5668cee5eb252b44e0c2b6fa3073c32"
-PREVIOUS_DIR = Path("/opt/quizforge/mixed-quiz-hotfix-725")
-PATCH_DIR = Path("/opt/quizforge/practice-weak-areas-hotfix")
+MIXED_DIR = Path("/opt/quizforge/mixed-quiz-hotfix-725")
+PREVIOUS_DIR = Path("/opt/quizforge/practice-weak-areas-hotfix")
+PATCH_DIR = Path("/opt/quizforge/targeted-practice-hotfix")
 PRICE_FILE = Path("/opt/quizforge/pricing-hotfix-2026-12-18/generation_costs.py")
 API_FILES = (Path("/etc/quizforge/api.env"), Path("/etc/quizforge/web-push-public.env"))
 API_VOLUMES = [
@@ -51,17 +63,20 @@ MAX_PRIVATE_FILE = 262144
 RELEASE_REFUSED, STORAGE_REFUSED, PROTECTED_REFUSED, API_REFUSED, GUARD_REFUSED, HEALTH_REFUSED = range(51, 57)
 
 # The API smoke check is entirely local and does not use the SDK or the DB.
-# Verify the imported module (not merely the presence of a file) and exercise a
-# synthetic mixed quiz on both releases and the new practice behavior on apply.
+# Verify all three imported modules, then exercise synthetic mixed and practice
+# quizzes. Each probe runs inside a short-lived isolated docker exec.
 SOURCE_CHECK = r"""
 from pathlib import Path
-import hashlib,sys
+import hashlib,json,sys
 if not __debug__: sys.exit(1)
-import quiz_service as q
-path = Path("/app/quiz_service.py")
-assert Path(q.__file__).resolve() == path
-digest = hashlib.sha256(path.read_bytes()).hexdigest()
-assert digest == sys.stdin.buffer.read(64).decode("ascii")
+expected = json.loads(sys.stdin.buffer.read(512))
+assert set(expected) == {"quiz_service.py", "cache_identity.py", "answer_review.py"}
+for name, checksum in expected.items():
+    path = Path("/app") / name
+    assert path.resolve() == path and hashlib.sha256(path.read_bytes()).hexdigest() == checksum
+import quiz_service as q, cache_identity as cache, answer_review as review
+for module in (q, cache, review):
+    assert Path(module.__file__).resolve() == Path("/app") / (module.__name__ + ".py")
 assert callable(q.generate_quiz_from_pages)
 assert "SHORT ANSWER GRADING RUBRIC" in q.question_mode_instructions("mixed")
 assert "accepted_answers must be [correct_answer]" in q.question_mode_instructions("mixed")
@@ -88,51 +103,81 @@ assert all(question.accepted_answers==["Cell-mediated immunity","CMI"]
 assert not q.get_quiz_validation_errors(quiz,question_count=15,
                 requested_question_type="mixed",page_count=1)
 """
-# Only add this to the new module's isolated, short-lived docker exec. A
-# synthetic client supplies one local response. Never call the model gateway.
+# Synthetic responses exercise the generator without calling the model gateway.
 PRACTICE_CHECK = r"""
-import asyncio,json
+import asyncio
 from types import SimpleNamespace
-missed = ["Which organs occupy the chest?", "What are two functions of the skeleton?"]
+missed = ["What does the rib cage protect?", "What does the skeletal system provide?"]
 examples = [
-    ("Which organs pump blood and exchange gases?", "Heart and lungs.", ["heart", "lungs"], 2),
-    ("How does the skeleton help organs?", "Support and protection.", ["support", "protection"], 3),
-    ("Which organ pumps blood?", "Heart", ["heart"], 2),
-    ("Which organs exchange gases?", "Lungs", ["lungs"], 2),
-    ("Which structures support the body?", "Bones", ["bones"], 3),
+    ("Which two organs are protected by the rib cage?", ["Heart", "lungs"], 2),
+    ("What are two roles of the skeletal system?", ["Support", "protection"], 3),
+    ("Which organ inside the rib cage pumps blood?", ["Heart"], 2),
+    ("Which organs within the rib cage exchange gases?", ["Lungs"], 2),
+    ("Which structures make up the skeletal system?", ["Bones"], 3),
 ]
-items = [q.GeneratedPracticeShortAnswerQuestion(question_type="short_answer", question=question,
-    correct_answer=answer, exact_alternate_answers=[], explanation="Synthetic.", source_pages=[page],
-    grading=dict(grading_version=2, grading_mode="concepts",
-        answer_groups=[[term] for term in terms], required_group_count=len(terms),
-        numeric_value=0, numeric_tolerance=0, numeric_unit=""))
-    for question, answer, terms, page in examples]
-synthetic = q.GeneratedPracticeShortAnswerQuiz(title="Synthetic practice", questions=items)
-async def parse(**kwargs):
-    assert kwargs["text_format"] is type(synthetic)
-    assert all(miss in kwargs["input"][0]["content"] for miss in missed)
-    return SimpleNamespace(status="completed", output_parsed=synthetic)
-async def client(key):
-    assert key == "synthetic"
-    return SimpleNamespace(responses=SimpleNamespace(parse=parse))
-q.os = SimpleNamespace(getenv=lambda _: "synthetic")
-q.get_openai_client = client
-practice = asyncio.run(q.generate_quiz_from_pages(
-    pages=[{"page_number":i, "text":text} for i,text in enumerate([
-        "The human body has organs that each perform a specific task.",
-        "The heart pumps blood and the lungs exchange gases in the chest.",
-        "Bones provide support and protection for the organs of the body."],1)],
-    question_count=5, difficulty="hard", question_type="short_answer",
-    focus_pages="2,3", focus_question_types="short_answer", avoid_questions=json.dumps(missed)))
-assert len(practice.questions)==5
-for item, (_, answer, _, page) in zip(practice.questions, examples):
-    assert item.correct_answer==answer.removesuffix(".") and item.accepted_answers==[item.correct_answer]
-    assert item.source_pages==[page] and item.choices==[] and item.correct_index==-1
-assert not q.get_quiz_validation_errors(practice, question_count=5, requested_question_type="short_answer",
-                                       page_count=3, allowed_page_numbers={1,2,3})
-practice.questions[0].accepted_answers=["Heart"]
-assert q.get_quiz_validation_errors(practice, question_count=5, requested_question_type="short_answer",
-                                    page_count=3, allowed_page_numbers={1,2,3})
+pages = [{"page_number":i, "text":text} for i,text in enumerate([
+    "The human body has organs that each perform a specific task.",
+    "The rib cage protects the heart, which pumps blood, and the lungs, which exchange gases.",
+    "Bones make up the skeletal system and provide support and protection."],1)]
+def practice_item(question, terms, page, linked):
+    fields = dict(question_type="short_answer", question=question,
+        exact_alternate_answers=[], explanation="Synthetic.", source_pages=[page],
+        grading=dict(grading_version=2, grading_mode="concepts",
+            answer_groups=[[term] for term in terms], required_group_count=len(terms),
+            numeric_value=0, numeric_tolerance=0, numeric_unit=""))
+    if linked:
+        return q.GeneratedTargetedPracticeShortAnswerQuestion(**fields, focus_question_id=page-1, answer_terms=terms)
+    answer = " and ".join(terms) + ("." if len(terms)>1 else "")
+    return q.GeneratedPracticeShortAnswerQuestion(**fields, correct_answer=answer)
+def check_practice(linked, earlier):
+    model = q.GeneratedTargetedPracticeShortAnswerQuiz if linked else q.GeneratedPracticeShortAnswerQuiz
+    synthetic = model(title="Synthetic practice", questions=[practice_item(*row, linked) for row in examples])
+    async def parse(**kwargs):
+        assert kwargs["text_format"] is model
+        assert all(any(miss in message["content"] for message in kwargs["input"]) for miss in earlier)
+        return SimpleNamespace(status="completed", output_parsed=synthetic)
+    async def client(key):
+        assert key == "synthetic"
+        return SimpleNamespace(responses=SimpleNamespace(parse=parse))
+    q.os = SimpleNamespace(getenv=lambda _: "synthetic")
+    q.get_openai_client = client
+    practice = asyncio.run(q.generate_quiz_from_pages(
+        pages=pages, question_count=5, difficulty="hard", question_type="short_answer",
+        focus_pages="2,3", focus_question_types="short_answer", avoid_questions=json.dumps(earlier)))
+    assert len(practice.questions)==5
+    for item, (_, terms, page) in zip(practice.questions, examples):
+        assert item.correct_answer==" and ".join(terms) and item.accepted_answers==[item.correct_answer]
+        assert item.source_pages==[page] and item.choices==[] and item.correct_index==-1
+        assert not {"focus_question_id","answer_terms"}.intersection(item.model_dump())
+    assert not q.get_quiz_validation_errors(practice, question_count=5, requested_question_type="short_answer",
+                                           page_count=3, allowed_page_numbers={1,2,3})
+    if linked:
+        material = "\n".join(page["text"] for page in pages)
+        assert not q.get_practice_focus_errors(synthetic, practice, earlier, material)
+        synthetic.questions[0].focus_question_id = 99
+        assert q.get_practice_focus_errors(synthetic, practice, earlier, material)
+    practice.questions[0].accepted_answers=["Heart"]
+    assert q.get_quiz_validation_errors(practice, question_count=5, requested_question_type="short_answer",
+                                        page_count=3, allowed_page_numbers={1,2,3})
+check_practice(False, [] if targeted else missed)
+"""
+# Verify explicit missed-question linkage, cache keys and ordered pairs without Redis or HTTP.
+TARGETED_CHECK = r"""
+check_practice(True, missed)
+for avoided in ("", "[]", "[ ]", '["  "]', json.dumps(missed)):
+    arguments = dict(cache_version="v1",user_id="synthetic",pdf_sha256="1"*64,
+        question_count=5,difficulty="hard",question_type="short_answer",
+        focus_pages="2,3",focus_question_types="short_answer",avoid_questions=avoided,content_type="application/pdf")
+    expected_key = dict(arguments)
+    if avoided == json.dumps(missed):
+        expected_key["practice_revision"] = 2
+    encoded = json.dumps(expected_key,sort_keys=True,separators=(",",":")).encode()
+    assert cache.build_quiz_cache_key_from_sha(**arguments) == "quizforge:quiz-cache:" + hashlib.sha256(encoded).hexdigest()
+for reply, result in (("Heart and stomach", "correct"), ("Stomach and heart", "incorrect"), ("Heart", None)):
+    case = review.AnswerReviewCase(question_index=0, question="Which organ pumps blood, and which organ stores food?",
+        correct_answer="Heart pumps blood and stomach stores food", student_answer=reply,
+        answer_groups=[["heart pumps blood"], ["stomach stores food"]], required_group_count=2)
+    assert review._ordered_identification_verdict(case) == result
 """
 PRICE_CHECK = r"""
 from pathlib import Path
@@ -162,6 +207,12 @@ class Store:
 
 
 @dataclass(frozen=True)
+class Predecessors:
+    mixed: Store
+    practice: Store
+
+
+@dataclass(frozen=True)
 class Live:
     compose: FileState
     ids: dict[str, str]
@@ -170,7 +221,7 @@ class Live:
     protected: tuple
     store: Store | None
     patched: bool
-    previous: Store
+    previous: Predecessors
 
 
 def digest(value: bytes) -> str:
@@ -194,7 +245,7 @@ def private(path: Path, mode: int) -> FileState:
     return value
 
 
-def parse_compose(raw: bytes) -> dict:
+def parse_json_object(raw: bytes | str) -> dict:
     def unique(pairs):
         value = dict(pairs)
         host.require(len(value) == len(pairs))
@@ -204,12 +255,27 @@ def parse_compose(raw: bytes) -> dict:
     return stack
 
 
+def unpack_payload(payload: bytes) -> dict[str, bytes]:
+    """Accept only the three named, byte-identical sources. Reject duplicate JSON keys."""
+    host.require(isinstance(payload, bytes) and 0 < len(payload) <= MAX_PAYLOAD)
+    raw = parse_json_object(payload.decode("utf-8"))
+    host.require(tuple(PATCH_SHAS) == MODULES and raw.keys() == PATCH_SHAS.keys()
+                 and all(isinstance(value, str) for value in raw.values()))
+    files = {name: raw[name].encode("utf-8") for name in MODULES}
+    host.require(all(digest(data) == PATCH_SHAS[name] for name, data in files.items()))
+    return files
+
+
+def mixed_bind() -> str:
+    return f"{MIXED_DIR / 'quiz_service.py'}:/app/quiz_service.py:ro"
+
+
 def previous_bind() -> str:
     return f"{PREVIOUS_DIR / 'quiz_service.py'}:/app/quiz_service.py:ro"
 
 
-def bind() -> str:
-    return f"{PATCH_DIR / 'quiz_service.py'}:/app/quiz_service.py:ro"
+def patched_binds() -> list[str]:
+    return [f"{PATCH_DIR / name}:/app/{name}:ro" for name in MODULES]
 
 
 def canonical_service(image: str, memory: int) -> dict:
@@ -260,7 +326,7 @@ def canonical_api(api: dict, patched: bool) -> dict:
         "environment": canonical_api_env(api["environment"]),
         "env_file": [{"path": str(path), "format": "raw"} for path in API_FILES],
         "ports": ["127.0.0.1:8000:8000"],
-        "volumes": API_VOLUMES + [bind() if patched else previous_bind()],
+        "volumes": API_VOLUMES + (patched_binds() if patched else [previous_bind()]),
         "depends_on": {"db": {"condition": "service_healthy"},
                        "redis": {"condition": "service_healthy"}},
         "healthcheck": {"test": ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',8000),2).close()"],
@@ -288,7 +354,7 @@ def same_config(observed: dict, expected: dict) -> bool:
 
 
 def compose_contract(raw: bytes, patched: bool) -> dict:
-    stack = parse_compose(raw)
+    stack = parse_json_object(raw)
     host.require(set(stack) == {"name", "services"} and stack["name"] == "quizforge-production")
     services = stack["services"]
     host.require(isinstance(services, dict) and set(services) == set(host.SERVICES) | {"notifier"})
@@ -303,16 +369,27 @@ def compose_contract(raw: bytes, patched: bool) -> dict:
     # The known administrative pricing correction only added its pinned bind.
     # Frontend correction, notification timer and key rotation do not modify
     # these services' Compose settings. Never add a mount to another consumer.
-    host.require(all(str(path) not in json.dumps(value) for path in (PREVIOUS_DIR, PATCH_DIR)
+    host.require(all(str(path) not in json.dumps(value) for path in (MIXED_DIR, PREVIOUS_DIR, PATCH_DIR)
                      for name, value in services.items() if name != "api"))
     return stack
 
 
-def previous_compose(before: bytes) -> bytes:
+def mixed_compose(before: bytes) -> bytes:
     # Replay the exact #725 transformation over its private original backup.
-    # The resulting API must have only the two baseline binds and the #725 bind.
-    stack = parse_compose(before)
-    stack["services"]["api"]["volumes"].append(previous_bind())
+    # read_previous also requires this output to match the #727 input byte for byte.
+    stack = parse_json_object(before)
+    volumes = stack["services"]["api"]["volumes"]
+    host.require(volumes == API_VOLUMES)
+    volumes.append(mixed_bind())
+    return (json.dumps(stack, indent=2) + "\n").encode("utf-8")
+
+
+def previous_compose(before: bytes) -> bytes:
+    # #727 changed only the original module bind, keeping the #725 store intact.
+    stack = parse_json_object(before)
+    volumes = stack["services"]["api"]["volumes"]
+    host.require(volumes == API_VOLUMES + [mixed_bind()])
+    volumes[-1] = previous_bind()
     after = (json.dumps(stack, indent=2) + "\n").encode("utf-8")
     compose_contract(after, False)
     return after
@@ -320,7 +397,7 @@ def previous_compose(before: bytes) -> bytes:
 
 def patched_compose(before: bytes) -> bytes:
     stack = compose_contract(before, False)
-    stack["services"]["api"]["volumes"][-1] = bind()
+    stack["services"]["api"]["volumes"][-1:] = patched_binds()
     return (json.dumps(stack, indent=2) + "\n").encode("utf-8")
 
 
@@ -346,41 +423,47 @@ def protected_files() -> tuple:
     return guard_env, api_env, pricing
 
 
-def manifest(before: bytes, after: bytes, owner: tuple[int, int], mode: int, source_sha: str) -> bytes:
-    record = {"schema": 1, "release": RELEASE, "patch_sha256": source_sha,
+def manifest(before: bytes, after: bytes, owner: tuple[int, int], mode: int, shas: dict[str, str]) -> bytes:
+    # Reproduce the original manifest bytes for the two single-file stores.
+    legacy = set(shas) == {"quiz_service.py"}
+    record = {"schema": 1 if legacy else 2, "release": RELEASE,
+              "patch_sha256": shas["quiz_service.py"] if legacy else shas,
               "before_sha256": digest(before), "after_sha256": digest(after),
               "owner": list(owner), "mode": mode}
     return (json.dumps(record) + "\n").encode()
 
 
-def load_store(directory: Path, expected_sha: str, transform) -> Store:
+def load_store(directory: Path, shas: dict[str, str], transform) -> Store:
     info = directory.lstat()
     host.require(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) == ROOT_OWNER
                  and stat.S_IMODE(info.st_mode) == 0o700)
     host.require({path.name for path in directory.iterdir()} ==
-                 {"quiz_service.py", "compose.before.json", "manifest.json"})
-    source = private(directory / "quiz_service.py", 0o444)
+                 {*shas, "compose.before.json", "manifest.json"})
+    sources = tuple(private(directory / name, 0o444) for name in shas)
+    host.require(all(digest(file.data) == sha for file, sha in zip(sources, shas.values())))
     before = private(directory / "compose.before.json", 0o600)
     metadata = private(directory / "manifest.json", 0o600)
-    host.require(digest(source.data) == expected_sha)
-    value = parse_compose(metadata.data)
+    value = parse_json_object(metadata.data)
     owner, mode = tuple(value["owner"]), value["mode"]
     host.require(all(type(item) is int for item in owner) and owner in (ROOT_OWNER, (1001, 1001))
                  and type(mode) is int and mode == 0o600)
     after = transform(before.data)
-    host.require(metadata.data == manifest(before.data, after, owner, mode, expected_sha))
-    return Store(before.data, after, owner, mode, (source, before, metadata), (info.st_dev, info.st_ino))
+    host.require(metadata.data == manifest(before.data, after, owner, mode, shas))
+    return Store(before.data, after, owner, mode, (*sources, before, metadata), (info.st_dev, info.st_ino))
 
 
-def read_previous() -> Store:
-    host.require(os.path.lexists(PREVIOUS_DIR))
-    return load_store(PREVIOUS_DIR, ORIGINAL_SHA, previous_compose)
+def read_previous() -> Predecessors:
+    host.require(os.path.lexists(MIXED_DIR) and os.path.lexists(PREVIOUS_DIR))
+    mixed = load_store(MIXED_DIR, {"quiz_service.py": MIXED_SHA}, mixed_compose)
+    practice = load_store(PREVIOUS_DIR, {"quiz_service.py": ORIGINAL_SHAS["quiz_service.py"]}, previous_compose)
+    host.require((mixed.owner, mixed.mode, mixed.after) == (practice.owner, practice.mode, practice.before))
+    return Predecessors(mixed, practice)
 
 
 def read_store() -> Store | None:
     if not os.path.lexists(PATCH_DIR):
         return None
-    return load_store(PATCH_DIR, PATCH_SHA, patched_compose)
+    return load_store(PATCH_DIR, PATCH_SHAS, patched_compose)
 
 
 def fsync_dir(path: Path) -> None:
@@ -400,20 +483,22 @@ def write_new(path: Path, data: bytes, mode: int) -> None:
         os.fsync(file.fileno())
 
 
-def create_store(original: FileState, payload: bytes, previous: Store) -> Store:
-    host.require((original.owner, original.mode, original.data) == (previous.owner, previous.mode, previous.after)
-                 and read_previous() == previous)
-    host.require(not os.path.lexists(PATCH_DIR) and digest(payload) == PATCH_SHA)
+def create_store(original: FileState, payload: bytes, previous: Predecessors) -> Store:
+    practice = previous.practice
+    host.require((original.owner, original.mode, original.data) == (practice.owner, practice.mode, practice.after)
+                 and read_previous() == previous and not os.path.lexists(PATCH_DIR))
+    sources = unpack_payload(payload)
     # Prepare privately; publish one complete directory rather than expose a
     # partially written bind/backup. The shared host lock covers this rename.
-    with tempfile.TemporaryDirectory(prefix=".practice-hotfix-", dir=PATCH_DIR.parent) as tmp:
+    with tempfile.TemporaryDirectory(prefix=".targeted-practice-hotfix-", dir=PATCH_DIR.parent) as tmp:
         stage = Path(tmp) / "complete"
         stage.mkdir(mode=0o700)
         after = patched_compose(original.data)
-        write_new(stage / "quiz_service.py", payload, 0o444)
+        for name, data in sources.items():
+            write_new(stage / name, data, 0o444)
         write_new(stage / "compose.before.json", original.data, 0o600)
         write_new(stage / "manifest.json", manifest(
-            original.data, after, original.owner, original.mode, PATCH_SHA), 0o600)
+            original.data, after, original.owner, original.mode, PATCH_SHAS), 0o600)
         fsync_dir(stage)
         host.require(not os.path.lexists(PATCH_DIR) and compose_state() == original and read_previous() == previous)
         os.rename(stage, PATCH_DIR)
@@ -426,7 +511,7 @@ def create_store(original: FileState, payload: bytes, previous: Store) -> Store:
 def replace_compose(expected: FileState, data: bytes, installed: list[FileState]) -> None:
     # Replace the real release's compose file, not the current directory link.
     release_file = host.RELEASES / RELEASE / "compose.json"
-    fd, name = tempfile.mkstemp(prefix=".practice-compose-", dir=release_file.parent)
+    fd, name = tempfile.mkstemp(prefix=".targeted-practice-compose-", dir=release_file.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             os.fchown(stream.fileno(), *expected.owner)
@@ -513,8 +598,10 @@ def api_check(stack: dict, cid: str, api_env: tuple[FileState, ...], patched: bo
               for mount in mounts if mount["Type"] != "tmpfs" and mount["Type"] == "bind"]
     host.require(all(mount["Type"] in ("bind", "tmpfs") for mount in mounts)
                  and len(actual) == len(expected) and set(actual) == expected)
-    probe = SOURCE_CHECK + PRACTICE_CHECK if patched else SOURCE_CHECK
-    host.exec_python(cid, probe, data=(PATCH_SHA if patched else ORIGINAL_SHA).encode())
+    probe = ("targeted = True\n" if patched else "targeted = False\n") + SOURCE_CHECK + PRACTICE_CHECK
+    if patched:
+        probe += TARGETED_CHECK
+    host.exec_python(cid, probe, data=json.dumps(PATCH_SHAS if patched else ORIGINAL_SHAS).encode(), timeout=30)
     return image
 
 
@@ -582,7 +669,7 @@ def preflight() -> Live:
         store = read_store()
         patched = state_mode(compose, store)
         host.require((compose.owner, compose.mode, store.before if store else compose.data) ==
-                     (previous.owner, previous.mode, previous.after))
+                     (previous.practice.owner, previous.practice.mode, previous.practice.after))
     with phase(PROTECTED_REFUSED):
         protected = protected_files()
     images = verify_runtime(compose, ids, protected, patched)
@@ -723,8 +810,8 @@ def lock(mode: str):
 
 def main(mode: str, payload: bytes) -> int:
     try:
-        host.require(os.geteuid() == 0 and mode in ("inspect", "apply", "rollback")
-                     and isinstance(payload, bytes) and digest(payload) == PATCH_SHA)
+        host.require(os.geteuid() == 0 and mode in ("inspect", "apply", "rollback"))
+        unpack_payload(payload)
         for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
             signal.signal(signum, host.stop)
         with lock(mode):

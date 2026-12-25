@@ -19,7 +19,7 @@ class ControllerTests(unittest.TestCase):
     ADMIN = "198.51.100.9/32"
     RUNNER = "192.0.2.9"
     IP = "203.0.113.9"
-    DATA = b"synthetic quiz generator"
+
 
     def setUp(self):
         stack = contextlib.ExitStack()
@@ -33,16 +33,21 @@ class ControllerTests(unittest.TestCase):
             "GITHUB_ACTOR_ID": "148009407",
             "GITHUB_ACTOR": "hamed-vasheghani",
             "GITHUB_TRIGGERING_ACTOR": "hamed-vasheghani",
-            "WEAK_PRACTICE_MODE": "inspect",
-            "WEAK_PRACTICE_CONFIRMATION": "inspect-weak-practice",
+            "TARGETED_PRACTICE_MODE": "inspect",
+            "TARGETED_PRACTICE_CONFIRMATION": "inspect-targeted-practice",
             "LIGHTSAIL_ADMIN_IPV4_CIDR": self.ADMIN,
             "AWS_SESSION_TOKEN": "synthetic-cloud-session",
         }, clear=True))
         self.out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-        self.source = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "quiz_service.py"
-        self.source.write_bytes(self.DATA)
-        stack.enter_context(patch.object(controller, "SOURCE", self.source))
-        stack.enter_context(patch.object(controller, "SOURCE_SHA256", hashlib.sha256(self.DATA).hexdigest()))
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.sources = {name: "synthetic " + name + " – test" for name in controller.remote.MODULES}
+        for name, source in self.sources.items():
+            (self.root / name).write_bytes(source.encode())
+        self.payload = json.dumps(self.sources, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        stack.enter_context(patch.object(controller, "SOURCE_DIR", self.root))
+        stack.enter_context(patch.object(controller.remote, "PATCH_SHAS", {
+            name: hashlib.sha256(value.encode()).hexdigest() for name, value in self.sources.items()
+        }))
         self.cloud = Mock()
         self.sdk = stack.enter_context(patch.object(controller, "boto3"))
         self.sdk.client.return_value = self.cloud
@@ -68,9 +73,9 @@ class ControllerTests(unittest.TestCase):
     def test_accepted_modes_require_exact_confirmation(self):
         for mode in ("inspect", "apply", "rollback"):
             with self.subTest(mode=mode), patch.dict(os.environ, {
-                "WEAK_PRACTICE_MODE": mode, "WEAK_PRACTICE_CONFIRMATION": f"{mode}-weak-practice",
+                "TARGETED_PRACTICE_MODE": mode, "TARGETED_PRACTICE_CONFIRMATION": f"{mode}-targeted-practice",
             }):
-                self.assertEqual(controller.reviewed_request(), (mode, self.DATA))
+                self.assertEqual(controller.reviewed_request(), (mode, self.payload))
         self.sdk.client.assert_not_called()
 
     def test_invalid_dispatch_before_aws(self):
@@ -78,24 +83,31 @@ class ControllerTests(unittest.TestCase):
                             ("GITHUB_REPOSITORY_ID", "123"), ("GITHUB_REPOSITORY", "other/QuizForge-AI"),
                             ("GITHUB_ACTOR_ID", "123"), ("GITHUB_ACTOR", "other"),
                             ("GITHUB_TRIGGERING_ACTOR", "other"),
-                            ("GITHUB_EVENT_NAME", "pull_request"), ("WEAK_PRACTICE_MODE", "apply"),
-                            ("WEAK_PRACTICE_CONFIRMATION", "inspect-mixed-quiz"),
-                            ("WEAK_PRACTICE_CONFIRMATION", "apply-weak-practice")):
+                            ("GITHUB_EVENT_NAME", "pull_request"), ("TARGETED_PRACTICE_MODE", "apply"),
+                            ("TARGETED_PRACTICE_CONFIRMATION", "inspect-mixed-quiz"),
+                            ("TARGETED_PRACTICE_CONFIRMATION", "inspect-weak-practice"),
+                            ("TARGETED_PRACTICE_CONFIRMATION", "apply-targeted-practice")):
             with self.subTest(name=name), patch.dict(os.environ, {name: value}):
                 self.assertEqual(controller.main(), 1)
-        with patch.dict(os.environ, {"WEAK_PRACTICE_MODE": "other", "WEAK_PRACTICE_CONFIRMATION": "other-weak-practice"}):
+        with patch.dict(os.environ, {"TARGETED_PRACTICE_MODE": "other", "TARGETED_PRACTICE_CONFIRMATION": "other-targeted-practice"}):
             self.assertEqual(controller.main(), 1)
         self.sdk.client.assert_not_called()
         self.ssh.assert_not_called()
 
     def test_wrong_hash_or_symlink_stops_before_aws(self):
-        self.source.write_bytes(self.DATA + b" altered")
-        self.assertEqual(controller.main(), 1)
-        target = self.source.with_suffix(".other")
-        target.write_bytes(self.DATA)
-        self.source.unlink()
-        self.source.symlink_to(target)
-        self.assertEqual(controller.main(), 1)
+        for name, content in self.sources.items():
+            with self.subTest(name=name):
+                path = self.root / name
+                path.write_bytes(content.encode() + b" altered")
+                self.assertEqual(controller.main(), 1)
+                path.unlink()
+                self.assertEqual(controller.main(), 1)
+                target = path.with_suffix(".other")
+                target.write_bytes(content.encode())
+                path.symlink_to(target)
+                self.assertEqual(controller.main(), 1)
+                path.unlink()
+                target.rename(path)
         self.sdk.client.assert_not_called()
         self.runner.assert_not_called()
 
@@ -120,9 +132,11 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("StrictHostKeyChecking=yes", command)
         self.assertEqual(command[-6:-1], ["sudo", "-n", "python3", "-I", "-c"])
         self.assertEqual(shlex.split(command[-1]), [controller.bootstrap("inspect")])
-        self.assertNotIn(self.DATA.decode(), " ".join(command))
+        self.assertLess(len(command[-1].encode()), 131072)
+        for source in self.sources.values():
+            self.assertNotIn(source, " ".join(command))
         options = self.ssh.call_args.kwargs
-        self.assertEqual(options["input"], self.DATA)
+        self.assertEqual(options["input"], self.payload)
         self.assertEqual(options["stdout"], subprocess.DEVNULL)
         self.assertEqual(options["stderr"], subprocess.DEVNULL)
         self.assertEqual(options["timeout"], 480)
@@ -227,10 +241,12 @@ class WorkflowTests(unittest.TestCase):
                      "github.repository == 'hamed-vasheghani/QuizForge-AI'", "github.repository_id == '1307099196'",
                      "github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'",
                      "github.run_attempt == 1", "group: quizforge-permanent-existing-release-promotion",
-                     "ref: 3a8382c90accd39e54f9077c3cafa64773f19ce5", "sparse-checkout: /backend/quiz_service.py"):
+                     "ref: d1cce212d68843cce800df18ee7a3efe14e9af64", "sparse-checkout: |",
+                     "/backend/quiz_service.py", "/backend/cache_identity.py", "/backend/answer_review.py"):
             self.assertIn(line, operation)
+        condition = operation.split("    if: >-\n")[1].split("\n    runs-on:")[0]
         for mode in controller.MODES:
-            self.assertIn(f"inputs.mode == '{mode}' && inputs.confirmation == '{mode}-weak-practice'", operation)
+            self.assertIn(f"inputs.mode == '{mode}' && inputs.confirmation == '{mode}-targeted-practice'", condition)
         self.assertLess(operation.index("reviewed_request()"), operation.index("configure-aws-credentials"))
         policy = json.loads(operation.split("inline-session-policy: >-")[1].split("\n      - name:")[0])
         self.assertEqual(len(policy["Statement"]), 1)

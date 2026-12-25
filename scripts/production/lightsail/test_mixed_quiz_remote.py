@@ -1,5 +1,6 @@
 """Synthetic host transaction and file safety tests; no live Docker or AWS."""
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,8 +18,10 @@ GUARD_IMAGE = b"sha256:" + b"b" * 64
 IDS = {name: str(i) * 64 for i, name in enumerate(remote.host.SERVICES, 1)}
 NEW_IDS = dict(IDS, api="a" * 64, guard="b" * 64)
 PROTECTED = ((123, b"synthetic-credential"), (), "synthetic-price")
-PAYLOAD = b"synthetic reviewed source"
-PAYLOAD_SHA = remote.digest(PAYLOAD)
+SOURCES = {"quiz_service.py": "synthetic quiz source\n", "cache_identity.py": "synthetic cache source\n",
+           "answer_review.py": "synthetic review source\n"}
+PAYLOAD = json.dumps(SOURCES, sort_keys=True, separators=(",", ":")).encode("utf-8")
+PAYLOAD_SHAS = {name: remote.digest(source.encode()) for name, source in SOURCES.items()}
 
 
 def original():
@@ -88,26 +91,37 @@ def store_for(before):
 
 
 class ConfigurationTests(unittest.TestCase):
-    def test_only_one_read_only_api_bind_changes(self):
+    def test_only_three_read_only_api_modules_replace_prior_quiz_bind(self):
         raw = before_bytes()
         actual = json.loads(remote.patched_compose(raw))
         expected = original()
         self.assertEqual(expected["services"]["api"]["volumes"][-1], remote.previous_bind())
-        self.assertNotEqual(remote.bind(), remote.previous_bind())
-        expected["services"]["api"]["volumes"][-1] = remote.bind()
+        self.assertNotIn(remote.previous_bind(), remote.patched_binds())
+        expected["services"]["api"]["volumes"][-1:] = [
+            f"{remote.PATCH_DIR}/{name}:/app/{name}:ro" for name in SOURCES
+        ]
         self.assertEqual(actual, expected)
         self.assertEqual(json.loads(raw), original())
-        self.assertTrue(remote.bind().endswith(":/app/quiz_service.py:ro"))
+        self.assertEqual(tuple(SOURCES), remote.MODULES)
+        self.assertEqual(tuple(SOURCES), tuple(remote.PATCH_SHAS))
+        self.assertEqual(remote.compose_contract(remote.patched_compose(raw), True), expected)
+        for index in range(3):
+            drift = json.loads(remote.patched_compose(raw))
+            drift["services"]["api"]["volumes"][-1-index] = remote.patched_binds()[-1-index][:-2] + "rw"
+            with self.assertRaises(remote.host.Refused):
+                remote.compose_contract(json.dumps(drift).encode(), True)
 
     def test_refuses_stale_image_release_bind_and_ambiguous_compose(self):
         for change in (
             lambda value: value["services"]["api"].update(image=GUARD_REF),
             lambda value: value["services"]["guard"].update(volumes=remote.GUARD_VOLUMES[:1]),
-            lambda value: value["services"]["api"]["volumes"].append(remote.bind()),
+            lambda value: value["services"]["api"]["volumes"].append(remote.patched_binds()[0]),
             lambda value: value["services"]["api"]["volumes"].pop(),
             lambda value: value["services"]["api"]["volumes"].append(remote.previous_bind()),
             lambda value: value["services"]["identity"].update(volumes=[remote.previous_bind()]),
-            lambda value: value["services"]["identity"].update(volumes=[remote.bind()]),
+            lambda value: value["services"]["identity"].update(volumes=[remote.mixed_bind()]),
+            lambda value: value["services"]["api"]["volumes"].__setitem__(-1, remote.mixed_bind()),
+            lambda value: value["services"]["identity"].update(volumes=[remote.patched_binds()[0]]),
             lambda value: value["services"]["api"].update(command=["python", "bad.py"]),
         ):
             value = original()
@@ -184,7 +198,7 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaises(remote.host.Refused):
             remote.patched_compose(json.dumps(drift).encode())
 
-    def test_running_api_checks_mixed_on_both_sources_and_practice_only_on_new_source(self):
+    def test_both_running_api_probes_check_all_imports_and_practice(self):
         for patched in (False, True):
             raw = remote.patched_compose(before_bytes()) if patched else before_bytes()
             stack = remote.compose_contract(raw, patched)
@@ -196,12 +210,45 @@ class ConfigurationTests(unittest.TestCase):
                  patch.object(remote.host, "run", side_effect=[inspect(remote.API_COMMAND), inspect(mounts)]), \
                  patch.object(remote.host, "matches"), patch.object(remote.host, "exec_python") as execute:
                 self.assertEqual(remote.api_check(stack, IDS["api"], (), patched), API_IMAGE)
-                expected = remote.SOURCE_CHECK + (remote.PRACTICE_CHECK if patched else "")
-                compile(expected, "<synthetic-container-probe>", "exec")
-                execute.assert_called_once_with(IDS["api"], expected,
-                                                data=(remote.PATCH_SHA if patched else remote.ORIGINAL_SHA).encode())
-                self.assertIn("question_count=15", expected)
-                self.assertEqual("question_count=5" in expected, patched)
+                execute.assert_called_once()
+                cid, probe = execute.call_args.args
+                self.assertEqual(execute.call_args.kwargs["timeout"], 30)
+                self.assertEqual(cid, IDS["api"])
+                compile(probe, "<synthetic-container-probe>", "exec")
+                self.assertEqual(json.loads(execute.call_args.kwargs["data"]),
+                                 remote.PATCH_SHAS if patched else remote.ORIGINAL_SHAS)
+                for name in SOURCES:
+                    self.assertIn(name, probe)
+                self.assertIn("question_count=15", probe)
+                self.assertIn("question_count=5", probe)
+                self.assertEqual(remote.TARGETED_CHECK in probe, patched)
+                self.assertTrue(probe.startswith(f"targeted = {patched!r}\n"))
+
+    def test_targeted_probe_exercises_linkage_cache_and_grading(self):
+        def key(**request):
+            if json.loads(request['avoid_questions'] or '[]') == ['missed']:
+                request['practice_revision'] = 2
+            encoded = json.dumps(request, sort_keys=True, separators=(',', ':')).encode()
+            return 'quizforge:quiz-cache:' + hashlib.sha256(encoded).hexdigest()
+
+        practice = Mock()
+        cache = Mock()
+        cache.build_quiz_cache_key_from_sha.side_effect = key
+        review = Mock()
+        review._ordered_identification_verdict.side_effect = ['correct', 'incorrect', None]
+        context = dict(json=json, hashlib=hashlib, check_practice=practice, missed=['missed'],
+                       cache=cache, review=review)
+        exec(remote.TARGETED_CHECK, context)
+        practice.assert_called_once_with(True, ['missed'])
+        self.assertEqual(cache.build_quiz_cache_key_from_sha.call_count, 5)
+        self.assertEqual([c.kwargs['student_answer'] for c in review.AnswerReviewCase.call_args_list],
+                         ['Heart and stomach', 'Stomach and heart', 'Heart'])
+        review._ordered_identification_verdict.side_effect = ['correct', 'correct', None]
+        with self.assertRaises(AssertionError):
+            exec(remote.TARGETED_CHECK, context)
+        cache.build_quiz_cache_key_from_sha.side_effect = lambda **request: 'stale'
+        with self.assertRaises(AssertionError):
+            exec(remote.TARGETED_CHECK, context)
 
     def test_idempotent_mode_and_exact_drift_refusal(self):
         before = before_state()
@@ -222,24 +269,36 @@ class ConfigurationTests(unittest.TestCase):
 class FileTests(unittest.TestCase):
     @contextlib.contextmanager
     def predecessor(self):
-        source = b"synthetic reviewed #725 source"
+        first = b"synthetic reviewed #725 source"
+        second = b"synthetic reviewed #727 source"
         owner = (os.getuid(), os.getgid())
+
+        def old_store(path, source, raw, after):
+            path.mkdir(mode=0o700)
+            metadata = {"schema": 1, "release": remote.RELEASE, "patch_sha256": remote.digest(source),
+                        "before_sha256": remote.digest(raw), "after_sha256": remote.digest(after),
+                        "owner": list(owner), "mode": 0o600}
+            remote.write_new(path / "quiz_service.py", source, 0o444)
+            remote.write_new(path / "compose.before.json", raw, 0o600)
+            remote.write_new(path / "manifest.json", (json.dumps(metadata) + "\n").encode(), 0o600)
+
         with tempfile.TemporaryDirectory() as directory:
+            mixed_dir = Path(directory) / "mixed"
             old = Path(directory) / "previous"
-            old.mkdir(mode=0o700)
-            with patch.multiple(remote, PREVIOUS_DIR=old, PATCH_DIR=Path(directory) / "patch", ROOT_OWNER=owner,
-                                ORIGINAL_SHA=remote.digest(source), PATCH_SHA=PAYLOAD_SHA):
+            originals = {**remote.ORIGINAL_SHAS, "quiz_service.py": remote.digest(second)}
+            with patch.multiple(remote, MIXED_DIR=mixed_dir, PREVIOUS_DIR=old, PATCH_DIR=Path(directory) / "patch",
+                                ROOT_OWNER=owner, MIXED_SHA=remote.digest(first), ORIGINAL_SHAS=originals,
+                                PATCH_SHAS=PAYLOAD_SHAS):
                 before = before_state(owner)
                 unbound = original()
                 unbound["services"]["api"]["volumes"].pop()
                 raw = (json.dumps(unbound, indent=4) + "\n").encode()
-                metadata = {"schema": 1, "release": remote.RELEASE, "patch_sha256": remote.digest(source),
-                            "before_sha256": remote.digest(raw), "after_sha256": remote.digest(before.data),
-                            "owner": list(owner), "mode": before.mode}
-                remote.write_new(old / "quiz_service.py", source, 0o444)
-                remote.write_new(old / "compose.before.json", raw, 0o600)
-                remote.write_new(old / "manifest.json", (json.dumps(metadata) + "\n").encode(), 0o600)
-                self.assertEqual(remote.previous_compose(raw), before.data)
+                unbound["services"]["api"]["volumes"].append(f"{mixed_dir}/quiz_service.py:/app/quiz_service.py:ro")
+                mixed = (json.dumps(unbound, indent=2) + "\n").encode()
+                old_store(mixed_dir, first, raw, mixed)
+                old_store(old, second, mixed, before.data)
+                self.assertEqual(remote.mixed_compose(raw), mixed)
+                self.assertEqual(remote.previous_compose(mixed), before.data)
                 with patch.object(remote, "compose_state", return_value=before):
                     yield before, remote.read_previous()
 
@@ -248,12 +307,17 @@ class FileTests(unittest.TestCase):
             patch_dir = remote.PATCH_DIR
             store = remote.create_store(before, PAYLOAD, previous)
             self.assertEqual(store.before, before.data)
-            self.assertEqual(store.before, previous.after)
+            self.assertEqual(store.before, previous.practice.after)
             self.assertEqual(store.after, remote.patched_compose(before.data))
             self.assertEqual(remote.read_store(), store)
             self.assertEqual(remote.read_previous(), previous)
             self.assertEqual(patch_dir.stat().st_mode & 0o777, 0o700)
-            self.assertEqual((patch_dir / "quiz_service.py").stat().st_mode & 0o777, 0o444)
+            for name, data in SOURCES.items():
+                self.assertEqual((patch_dir / name).stat().st_mode & 0o777, 0o444)
+                self.assertEqual((patch_dir / name).read_bytes(), data.encode())
+            manifest = json.loads((patch_dir / "manifest.json").read_bytes())
+            self.assertEqual(manifest["schema"], 2)
+            self.assertEqual(manifest["patch_sha256"], PAYLOAD_SHAS)
             self.assertEqual((patch_dir / "compose.before.json").stat().st_mode & 0o777, 0o600)
             self.assertEqual((patch_dir / "manifest.json").stat().st_mode & 0o777, 0o600)
             with self.assertRaises(remote.host.Refused):
@@ -279,11 +343,49 @@ class FileTests(unittest.TestCase):
                     remote.create_store(before, PAYLOAD, previous)
                 self.assertFalse(remote.PATCH_DIR.exists())
 
+    def test_mixed_backup_verified_even_when_immediate_predecessor_is_intact(self):
+        for name in ("quiz_service.py", "manifest.json", "compose.before.json"):
+            with self.subTest(name=name), self.predecessor() as (before, previous):
+                file = remote.MIXED_DIR / name
+                temp = file.with_name("replacement")
+                remote.write_new(temp, file.read_bytes() + b" ", file.stat().st_mode & 0o777)
+                temp.replace(file)
+                with self.assertRaises(remote.host.Refused):
+                    remote.read_previous()
+                with self.assertRaises(remote.host.Refused):
+                    remote.create_store(before, PAYLOAD, previous)
+                self.assertFalse(remote.PATCH_DIR.exists())
+
+    def test_rejects_disconnected_but_individually_consistent_backups(self):
+        with self.predecessor() as (before, previous):
+            backup = remote.PREVIOUS_DIR / "compose.before.json"
+            manifest = remote.PREVIOUS_DIR / "manifest.json"
+            mismatched = backup.read_bytes() + b" "
+            backup.write_bytes(mismatched)
+            metadata = json.loads(manifest.read_bytes())
+            metadata["before_sha256"] = remote.digest(mismatched)
+            manifest.write_bytes((json.dumps(metadata) + "\n").encode())
+            self.assertEqual(remote.previous_compose(mismatched), before.data)
+            with self.assertRaises(remote.host.Refused):
+                remote.read_previous()
+
+    def test_drift_in_any_targeted_module_rejected_after_apply(self):
+        for name in SOURCES:
+            with self.subTest(name=name), self.predecessor() as (before, previous):
+                remote.create_store(before, PAYLOAD, previous)
+                target = remote.PATCH_DIR / name
+                staged = target.with_name("staged")
+                remote.write_new(staged, b"drift", 0o444)
+                staged.replace(target)
+                with self.assertRaises(remote.host.Refused):
+                    remote.read_store()
+                self.assertEqual(remote.read_previous(), previous)
+
     def test_predecessor_source_hash_and_inode_both_checked(self):
         for identical in (True, False):
             with self.subTest(identical=identical), self.predecessor() as (before, previous):
                 old = remote.PREVIOUS_DIR / "quiz_service.py"
-                raw = previous.files[0].data if identical else PAYLOAD
+                raw = previous.practice.files[0].data if identical else PAYLOAD
                 staged = old.with_name("replacement")
                 remote.write_new(staged, raw, 0o444)
                 staged.replace(old)
@@ -314,6 +416,39 @@ class FileTests(unittest.TestCase):
                     with self.assertRaises(remote.host.Refused) as error:
                         remote.preflight()
                     self.assertEqual(error.exception.code, remote.STORAGE_REFUSED)
+
+    def test_full_file_transaction_round_trip_and_idempotence(self):
+        # Exercise real backup reads, publication, compose replacement and
+        # verification together. Only the host runtime and Docker are simulated.
+        with self.predecessor() as (before, previous), contextlib.ExitStack() as stack:
+            releases = remote.PATCH_DIR.parent / "releases"
+            compose = releases / remote.RELEASE / "compose.json"
+            compose.parent.mkdir(parents=True)
+            remote.write_new(compose, before.data, before.mode)
+            stack.enter_context(patch.object(remote.host, "RELEASES", releases))
+            stack.enter_context(patch.object(remote, "compose_state", side_effect=lambda: remote.read_file(compose)))
+            stack.enter_context(patch.object(remote, "protected_files", return_value=PROTECTED))
+            stack.enter_context(patch.object(remote, "check_local_image", side_effect={
+                API_REF: API_IMAGE, GUARD_REF: GUARD_IMAGE}.__getitem__))
+            stack.enter_context(patch.object(remote, "verify_runtime", return_value=(API_IMAGE, GUARD_IMAGE)))
+            stack.enter_context(patch.object(remote, "readiness"))
+            ids = stack.enter_context(patch.object(remote, "all_ids", return_value=IDS))
+
+            def restart(*args):
+                ids.return_value = NEW_IDS if ids.return_value == IDS else IDS
+
+            recreate = stack.enter_context(patch.object(remote, "recreate", side_effect=restart))
+            for mode, active, restarts in (
+                ("inspect", False, 0), ("apply", True, 1), ("apply", True, 1), ("inspect", True, 1),
+                ("rollback", False, 2), ("rollback", False, 2), ("apply", True, 3), ("rollback", False, 4),
+            ):
+                with self.subTest(mode=mode, restarts=restarts):
+                    self.assertEqual(remote.transaction(mode, PAYLOAD), 0)
+                    self.assertEqual(recreate.call_count, restarts)
+                    self.assertEqual(remote.preflight().patched, active)
+                    self.assertEqual(remote.read_previous(), previous)
+                    expected = remote.patched_compose(before.data) if active else previous.practice.after
+                    self.assertEqual(compose.read_bytes(), expected)
 
     def test_atomic_compose_replace_preserves_ownership_mode_and_refuses_stale_file(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -535,6 +670,21 @@ class RecreationTests(unittest.TestCase):
 
 
 class EntryTests(unittest.TestCase):
+    def test_requires_exact_bounded_bundle_before_lock(self):
+        with patch.object(remote.os, "geteuid", return_value=0), patch.object(remote, "PATCH_SHAS", PAYLOAD_SHAS), \
+             patch.object(remote, "lock") as lock:
+            self.assertEqual(remote.unpack_payload(PAYLOAD), {name: raw.encode() for name, raw in SOURCES.items()})
+            invalid = [b"", b"[]", b"\xff", PAYLOAD + b" " * remote.MAX_PAYLOAD,
+                       b'{"quiz_service.py":"duplicate",' + PAYLOAD[1:],
+                       json.dumps({**SOURCES, "../other.py": "extra"}).encode()]
+            for name in SOURCES:
+                invalid.extend([json.dumps({key: val for key, val in SOURCES.items() if key != name}).encode(),
+                                json.dumps({**SOURCES, name: None}).encode(),
+                                json.dumps({**SOURCES, name: SOURCES[name] + " "}).encode()])
+            for payload in invalid:
+                self.assertEqual(remote.main("apply", payload), remote.host.PREFLIGHT)
+            lock.assert_not_called()
+
     def test_entry_rejects_wrong_payload_or_mode_before_lock(self):
         with patch.object(remote.os, "geteuid", return_value=0), patch.object(remote, "lock") as lock:
             self.assertEqual(remote.main("apply", b"wrong"), remote.host.PREFLIGHT)
@@ -542,7 +692,7 @@ class EntryTests(unittest.TestCase):
             lock.assert_not_called()
 
     def test_safe_phase_status_survives_entry_point(self):
-        with patch.object(remote.os, "geteuid", return_value=0), patch.object(remote, "PATCH_SHA", PAYLOAD_SHA), \
+        with patch.object(remote.os, "geteuid", return_value=0), patch.object(remote, "PATCH_SHAS", PAYLOAD_SHAS), \
              patch.object(remote.signal, "signal"), patch.object(remote, "lock", return_value=contextlib.nullcontext()), \
              patch.object(remote, "transaction", side_effect=remote.host.Refused(remote.PROTECTED_REFUSED)):
             self.assertEqual(remote.main("inspect", PAYLOAD), remote.PROTECTED_REFUSED)
