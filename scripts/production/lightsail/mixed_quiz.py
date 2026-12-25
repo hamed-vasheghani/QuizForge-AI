@@ -1,11 +1,11 @@
-"""Manual controller for the reviewed weak-area practice generator on Lightsail.
+"""Manual controller for the reviewed targeted practice modules on Lightsail.
 
 The only bytes sent to the remote transaction on stdin are the pinned Python
-module. Existing provider credentials stay on the host throughout.
+modules. Existing provider credentials stay on the host throughout.
 """
 from __future__ import annotations
 
-import hashlib
+import json
 import ipaddress
 import os
 from pathlib import Path
@@ -28,11 +28,10 @@ from scripts.production.lightsail import mixed_quiz_remote as remote
 from scripts.production.lightsail.rotate_openai_key_remote import PREFLIGHT, ROLLED_BACK, UNCERTAIN
 
 HERE = Path(__file__).resolve().parent
-SOURCE = HERE.parents[2] / "reviewed-app/backend/quiz_service.py"
-SOURCE_SHA256 = remote.PATCH_SHA
+SOURCE_DIR = HERE.parents[2] / "reviewed-app/backend"
 MODES = ("inspect", "apply", "rollback")
 FAILURES = {
-    PREFLIGHT: "Preflight refused the weak practice operation. Inspect the host before retrying.",
+    PREFLIGHT: "Preflight refused the targeted practice operation. Inspect the host before retrying.",
     remote.RELEASE_REFUSED: "Preflight refused the release, Compose configuration or service identities.",
     remote.STORAGE_REFUSED: "Preflight refused the backup or file mount configuration.",
     remote.PROTECTED_REFUSED: "Preflight refused the protected files, pricing or environment configuration.",
@@ -52,8 +51,8 @@ def confirmed_mode() -> str:
             or os.environ.get("GITHUB_ACTOR") != "hamed-vasheghani"
             or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "hamed-vasheghani"):
         raise ValueError("Owner dispatch required")
-    mode = os.environ.get("WEAK_PRACTICE_MODE")
-    if mode not in MODES or os.environ.get("WEAK_PRACTICE_CONFIRMATION") != f"{mode}-weak-practice":
+    mode = os.environ.get("TARGETED_PRACTICE_MODE")
+    if mode not in MODES or os.environ.get("TARGETED_PRACTICE_CONFIRMATION") != f"{mode}-targeted-practice":
         raise ValueError("Explicit mode-specific confirmation required")
     return mode
 
@@ -61,11 +60,16 @@ def confirmed_mode() -> str:
 def reviewed_request() -> tuple[str, bytes]:
     """Run before assuming a role and repeat immediately before AWS access."""
     mode = confirmed_mode()
-    if SOURCE.is_symlink() or not SOURCE.is_file() or SOURCE.stat().st_size > 65536:
-        raise ValueError("Expected the pinned quiz generator")
-    payload = SOURCE.read_bytes()
-    if hashlib.sha256(payload).hexdigest() != SOURCE_SHA256:
-        raise ValueError("Quiz generator digest mismatch")
+    if SOURCE_DIR.is_symlink() or SOURCE_DIR.parent.is_symlink():
+        raise ValueError("Invalid reviewed source directory")
+    sources = {}
+    for name in remote.MODULES:
+        source = SOURCE_DIR / name
+        if source.is_symlink() or not source.is_file() or source.stat().st_size > remote.MAX_PAYLOAD:
+            raise ValueError("Expected regular files for all reviewed modules")
+        sources[name] = source.read_bytes().decode("utf-8")
+    payload = json.dumps(sources, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    remote.unpack_payload(payload)  # Same strict filename and digest checks as on the host.
     return mode, payload
 
 
@@ -80,7 +84,7 @@ def bootstrap(mode: str) -> str:
             f"mod = sys.modules[{name!r}] = types.ModuleType({name!r})",
             f"exec(compile({source!r}, {name!r}, 'exec'), mod.__dict__)",
         ))
-    lines.append(f"raise SystemExit(mod.main({mode!r}, sys.stdin.buffer.read(65537)))")
+    lines.append(f"raise SystemExit(mod.main({mode!r}, sys.stdin.buffer.read({remote.MAX_PAYLOAD + 1})))")
     return "\n".join(lines)
 
 
@@ -160,7 +164,7 @@ def operate(mode: str, payload: bytes) -> bool:
     if outcome:
         print(FAILURES.get(outcome, FAILURES[UNCERTAIN]))
     else:
-        print(f"Remote weak practice {mode} verified.")
+        print(f"Remote targeted practice {mode} verified.")
     return outcome == 0 and restored
 
 
