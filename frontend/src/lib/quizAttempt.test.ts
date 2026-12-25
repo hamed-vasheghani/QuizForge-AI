@@ -75,6 +75,60 @@ const quiz = {
   ],
 }
 
+// Replay a cached practice attempt with full verb phrases in the original
+// rubric. Only the two-function question was intentionally incomplete.
+function practiceItem(question, terms) {
+  return {
+    ...shortAnswer,
+    question,
+    correct_answer: terms.join(' and '),
+    accepted_answers: [terms.join(' and ')],
+    grading: {
+      ...conceptGrading,
+      answer_groups: terms.map(term => [term]),
+      required_group_count: terms.length,
+    },
+  }
+}
+const practice = {
+  title: 'Skeletal system',
+  questions: [
+    practiceItem('Which two organs does the rib cage protect?', ['Heart', 'Lungs']),
+    practiceItem('What two functions does the skeletal system perform? Give both in any order.',
+      ['Supports the body', 'Protects the body']),
+    practiceItem('Which organ pumps blood?', ['Heart']),
+    practiceItem('A student claims that the skeletal system only supports the body. What additional function from the study material should the student name?',
+      ['Protects the body']),
+    practiceItem('Which system gives the body support and protection?', ['Skeletal system']),
+  ],
+}
+const practiceAnswers = ['Lungs and heart', 'Support', 'Heart', 'Protection', 'Skeletal system']
+assert.equal(calculateAttemptScore(practice, practiceAnswers, {}), 4)
+assert.deepEqual(getIncorrectQuestionIndexes(practice, practiceAnswers, {}), [1])
+assert.deepEqual(
+  buildAttemptReviewCases(practice, practiceAnswers, [0, 1, 2, 3, 4]).map(item => item.question_index),
+  [1],
+)
+assert.equal(
+  calculateAttemptScore(practice, { ...practiceAnswers, 1: 'Protection and support' }, {}),
+  5,
+)
+// A related word is a reason to review, never sufficient by itself when
+// the requested object is missing.
+const objectQuiz = {
+  title: 'Protection',
+  questions: [practiceItem('What does the rib cage protect?', ['Protects the heart and lungs'])],
+}
+const objectAnswer = ['Protection']
+assert.equal(calculateAttemptScore(objectQuiz, objectAnswer, {}), 0)
+const objectCases = buildAttemptReviewCases(objectQuiz, objectAnswer, [0])
+assert.equal(objectCases.length, 1)
+assert.equal(objectCases[0].student_answer, 'Protection')
+const rejected = mergeAttemptReviewDecisions({}, objectQuiz, objectCases, [
+  { question_index: 0, verdict: 'incorrect', confidence: 1, reason: 'The organs are missing.' },
+])
+assert.equal(calculateAttemptScore(objectQuiz, objectAnswer, rejected), 0)
+
 assert.equal(
   isAttemptQuestionCorrect(
     multipleChoice,

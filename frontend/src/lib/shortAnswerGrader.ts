@@ -17,6 +17,7 @@ export type ShortAnswerGradingSpec = {
 }
 
 export type ShortAnswerQuestion = {
+  question?: string
   correct_answer: string
   accepted_answers: string[]
   grading?: ShortAnswerGradingSpec
@@ -340,6 +341,134 @@ function gradeLegacyAnswer(
   }
 }
 
+// Explicit, bounded linguistic equivalences for naming broad functions. Do not
+// stem arbitrary verbs or discard a specific object (e.g. "protects the heart").
+const FUNCTION_LABELS = new Map<string, string>([
+  ...[
+    'support', 'supports', 'supporting',
+    'support the body', 'supports the body', 'supporting the body',
+    'support body', 'supports body', 'supporting body',
+    'support of the body', 'body support',
+  ].map((phrase) => [phrase, 'support'] as const),
+  ...[
+    'protection', 'protect', 'protects', 'protecting',
+    'protect the body', 'protects the body', 'protecting the body',
+    'protect body', 'protects body', 'protecting body',
+    'protection of the body', 'body protection',
+  ].map((phrase) => [phrase, 'protection'] as const),
+  ...[
+    'movement', 'move', 'moves', 'moving',
+    'enable movement', 'enables movement', 'enabling movement',
+    'allow movement', 'allows movement', 'allowing movement',
+  ].map((phrase) => [phrase, 'movement'] as const),
+])
+
+const NON_POSITIVE_FUNCTION_TEXT = /\b(?:not|no|never|without|or|either|neither|nor|except|instead|but|cannot|cant|dont|doesnt|isnt|arent|wasnt|werent|didnt)\b|n['’]t\b/i
+
+// A name is sufficient only for a simple, unordered identification task.
+// Constrain the entire request, including modifiers after the subject.
+const FUNCTION_REQUEST = /^(?:(?:what|which) (?:(?:is|are|was|were) )?|(?:name|identify|give|list|state) )(?:(?:the|a|an|any|one|two|three|four|five|another|additional|other|main|primary|key|major|basic|general|important) ){0,5}(?:functions?|roles?)\b/
+const NEEDS_DETAIL = /\b(?:why|how|with|and|plus|include\w*|including|expla\w*|describ\w*|descript\w*|elaborat\w*|detail\w*|justif\w*|compar\w*|examples?|reasons?|reasoning|evidence|illustrat\w*|discuss\w*|rationale\w*)\b/
+const NEEDS_ORDER = /\b(?:respectively|sequen\w*|order\w*|chronolog\w*|alphabet\w*|numerical\w*|ascend\w*|descend\w*|reverse\w*|first|second|then|followed by|rank\w*)\b/
+
+function asksForFunctionLabel(stem: string | undefined) {
+  if (!stem) return false
+  const text = stem.toLowerCase().trim().replace(/\s+/g, ' ')
+    .replace(/\b(?:give both )?in any order[.!?]?$/, '')
+    .replace(/\bin order (to|for)\b/g, '$1')
+  const clauses = text.split(/[.!?]+/).map((part) => part.trim()).filter(Boolean)
+  const prompt = clauses.pop()
+  if (!prompt || !FUNCTION_REQUEST.test(prompt) || NON_POSITIVE_FUNCTION_TEXT.test(prompt)) return false
+  // A preceding scenario may state a claim, but not assign a second task.
+  if (clauses.some((part) => /^(?:what|which|who|where|when|name|identify|give|list|state)\b/.test(part)) ||
+      (text.match(/\?/g) ?? []).length > 1 || NEEDS_ORDER.test(text) || NEEDS_DETAIL.test(prompt)) return false
+  if (clauses.some((part) => /\b(?:expla\w*|describ\w*|justif\w*|elaborat\w*|examples?|evidence|why|how)\b/.test(part))) return false
+
+  const rest = prompt.replace(FUNCTION_REQUEST, '').trim()
+  return !rest ||
+    /^(?:of|for) (?:[a-z-]+ ){0,4}[a-z-]+$/.test(rest) ||
+    /^(?:do|does|did|can) (?:[a-z-]+ ){1,5}(?:perform|serve|provide|have|play|fulfill)$/.test(rest) ||
+    /^(?:from (?:[a-z-]+ ){1,5})?(?:should|can|must|could) (?:[a-z-]+ ){1,4}(?:name|identify|give|list|state)$/.test(rest) ||
+    /^to (?:refute|correct|challenge) (?:this|that|the) (?:claim|statement)$/.test(rest)
+}
+
+function plainFunctionPhrase(value: string) {
+  const phrase = value.trim().toLowerCase().replace(/\.$/, '').trim()
+  return /^[a-z]+(?:[ \t]+[a-z]+)*$/.test(phrase)
+    ? phrase.replace(/[ \t]+/g, ' ')
+    : null
+}
+
+function boundedFunctionLabel(value: string) {
+  const phrase = plainFunctionPhrase(value)
+  return phrase === null ? undefined : FUNCTION_LABELS.get(phrase)
+}
+
+type FunctionListMatch = { matchedGroups: number; ambiguous: boolean }
+
+function matchesFunctionItem(phrase: string, alias: string) {
+  const expected = plainFunctionPhrase(alias)
+  if (expected === null) return false
+  const label = FUNCTION_LABELS.get(phrase)
+  if (label !== undefined && FUNCTION_LABELS.has(expected)) {
+    return FUNCTION_LABELS.get(expected) === label
+  }
+  // Preserve spelling tolerance only against the original whole phrase.
+  // Never manufacture a new fuzzy alias from an inferred label.
+  const tokens = phrase.split(' ')
+  const reference = expected.split(' ')
+  return tokens.length === reference.length && sequenceMatches(tokens, reference)
+}
+
+function matchConciseFunctionList(
+  question: ShortAnswerQuestion,
+  answer: string,
+  groups: string[][],
+): FunctionListMatch | null {
+  if (!asksForFunctionLabel(question.question) ||
+      !groups.some((group) => group.some((alias) => boundedFunctionLabel(alias) !== undefined)) ||
+      [question.correct_answer, ...groups.flat()].some((alias) => NON_POSITIVE_FUNCTION_TEXT.test(alias))) {
+    return null
+  }
+
+  // Do not promote alternative, qualified, or negated answers. The existing
+  // rubric may otherwise find a positive token inside a contradictory phrase.
+  if (NON_POSITIVE_FUNCTION_TEXT.test(answer) || /[/|]/.test(answer)) {
+    return { matchedGroups: 0, ambiguous: true }
+  }
+
+  const text = answer.trim().toLowerCase().replace(/\.$/, '').trim()
+  const parts = text.split(/\s*,\s*(?:and\s+)?|\s+and\s+/)
+  const phrases = parts.map((part) => part.includes('.') ? null : plainFunctionPhrase(part))
+  const labels = phrases.map((phrase) => phrase === null ? undefined : FUNCTION_LABELS.get(phrase))
+  if (!labels.some((label) => label !== undefined)) {
+    // Two or more bare labels without a list separator do not establish an
+    // explicit unordered list, even if an older substring alias could match.
+    const words = plainFunctionPhrase(text)?.split(' ') ?? []
+    if (words.length > 1 && words.every((word) => FUNCTION_LABELS.has(word))) {
+      return { matchedGroups: 0, ambiguous: true }
+    }
+    // Preserve the prior matcher for full prose and other genuine aliases;
+    // only the concise function-label path gains this exact-list equivalence.
+    return null
+  }
+
+  const matched = new Set<number>()
+  for (let index = 0; index < phrases.length; index += 1) {
+    const phrase = phrases[index]
+    if (phrase === null) return { matchedGroups: 0, ambiguous: true }
+    const candidates = groups.flatMap((group, groupIndex) =>
+      group.some((alias) => matchesFunctionItem(phrase, alias))
+        ? [groupIndex] : [],
+    )
+    if (candidates.length !== 1 || matched.has(candidates[0])) {
+      return { matchedGroups: 0, ambiguous: true }
+    }
+    matched.add(candidates[0])
+  }
+  return { matchedGroups: matched.size, ambiguous: false }
+}
+
 function gradeConceptAnswer(
   question: ShortAnswerQuestion,
   answer: string,
@@ -369,26 +498,33 @@ function gradeConceptAnswer(
     groups.length,
   )
 
-  const matchedGroups = groups.filter(
+  const functionList = grading.grading_version === 2
+    ? matchConciseFunctionList(question, answer, groups)
+    : null
+  const matchedGroups = functionList?.matchedGroups ?? groups.filter(
     (group) =>
       group.some((alias) =>
         aliasMatches(answer, alias),
       ),
   ).length
 
-  const borderline =
-    hasUnexpectedNegation(
+  const unexpectedNegation = hasUnexpectedNegation(
       answer,
       question.correct_answer,
     )
+  // Ambiguous lists already have zero matches. Only relevant overlap or
+  // the existing negation check should route them into semantic review.
+  const borderline = unexpectedNegation
 
   const correct =
     matchedGroups >= requiredGroups &&
     !borderline
 
-  const feedback = borderline
+  const feedback = unexpectedNegation
     ? 'The answer contains negation, so its meaning is ambiguous for automatic grading.'
-    : `Matched ${matchedGroups} of ${requiredGroups} required concepts.`
+    : functionList?.ambiguous
+      ? 'Name each requested function once and separate multiple answers with commas or “and”.'
+      : `Matched ${matchedGroups} of ${requiredGroups} required concepts.`
 
   return {
     correct,
