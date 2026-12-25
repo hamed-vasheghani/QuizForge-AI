@@ -113,6 +113,20 @@ def test_quiz_cache_key_keeps_existing_fingerprint():
     )
 
 
+def test_missed_question_practice_no_longer_replays_page_only_quizzes():
+    kwargs = quiz_key_kwargs()
+    kwargs["avoid_questions"] = '["Which organs protect the brain?"]'
+    key = build_quiz_identity(cache_version="v1", **kwargs)
+    assert key != (
+        "quizforge:quiz-cache:"
+        "f8069212dedc39e5609733507fe281bd4738888013147aed004b45e16accfbfc"
+    )
+    assert key == redis_integration.build_quiz_cache_key_from_sha(**kwargs)
+    assert key == processed_documents.build_quiz_cache_key_from_sha(**kwargs)
+    for field, value in (("user_id", "user-2"), ("avoid_questions", '["Another topic?"]')):
+        assert build_quiz_identity(cache_version="v1", **{**kwargs, field: value}) != key
+
+
 def test_runtime_cache_versions_feed_canonical_helpers():
     document_key = build_document_identity(
         cache_version=(

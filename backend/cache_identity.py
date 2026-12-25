@@ -70,6 +70,9 @@ def build_quiz_cache_key_from_sha(
     avoid_questions: str,
     content_type: str | None,
 ):
+    # Retain ordinary quiz/PDF cache hits. Older follow-ups may have used only
+    # the selected pages even when the user supplied specific missed questions.
+    missed = avoid_questions.strip()
     return _build_cache_key(
         prefix=QUIZ_CACHE_PREFIX,
         request_data={
@@ -82,6 +85,7 @@ def build_quiz_cache_key_from_sha(
             "question_type": question_type.strip().lower(),
             "focus_pages": focus_pages.strip(),
             "focus_question_types": focus_question_types.strip(),
-            "avoid_questions": avoid_questions.strip(),
+            "avoid_questions": missed,
+            **({"practice_revision": 2} if missed not in ("", "[]") else {}),
         },
     )
