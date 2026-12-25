@@ -1,4 +1,4 @@
-name: Permanent Lightsail Cognito frontend correction
+name: Lightsail function grading
 
 on:
   pull_request:
@@ -10,8 +10,16 @@ on:
       - "scripts/production/lightsail/release-lock.json"
       - ".github/workflows/lightsail-release-candidate-build.yml"
       - ".github/workflows/lightsail-app-stage.yml"
-      - "scripts/production/lightsail/release-lock.json"
+      - "scripts/production/lightsail/Caddyfile"
+      - "scripts/production/lightsail/manual_dispatch.py"
+      - "scripts/production/build.py"
   workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Type deploy-function-grading to update only the production frontend
+        required: true
+        type: string
+
 permissions:
   contents: read
 
@@ -30,6 +38,39 @@ jobs:
         run: |
           python -m py_compile scripts/production/lightsail/frontend_hotfix.py
           python -m unittest scripts.production.lightsail.test_frontend_hotfix -v
+      - uses: actions/checkout@v7
+        with:
+          ref: e6c64fb0d444360d4e6e3e678ed13ba11519ae06
+          sparse-checkout: frontend
+          path: application-candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Rehearse the pinned Cognito build with synthetic settings
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          config = dict(pool="ca-central-1_TestPool", client="simulatedclient",
+                        auth_origin="https://quizforge-000000000000.auth.ca-central-1.amazoncognito.com",
+                        frontend_url="https://quizfromnotes.com", api_url="https://api.quizfromnotes.com",
+                        legacy_url="https://vfxmsvphgcaizqnbyjip.supabase.co",
+                        legacy_publishable_key="sb_publishable_syntheticFixtureOnly0000",
+                        sms_mfa_enabled=False, google_signin_enabled=True)
+          (Path(os.environ["RUNNER_TEMP"]) / "synthetic.json").write_text(json.dumps(config))
+          PY
+          python scripts/production/build.py "$RUNNER_TEMP/synthetic.json" application-candidate/frontend "$RUNNER_TEMP/rehearsal"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          assets = Path(os.environ["RUNNER_TEMP"]) / "rehearsal/dist/assets"
+          markers = [b"Sign in or create an account.", b"Sign in with email", b"Already registered? Sign in",
+                     b"/^([a-z]{4,}?)(s|ing|ion)$/", b"protection of the body"]
+          code = [path.read_bytes() for path in assets.glob("*.js")]
+          if not all(any(marker in chunk for chunk in code) for marker in markers):
+              raise RuntimeError("Built frontend lacks required sign-in or grading code")
+          PY
 
   deploy:
     needs: validate
@@ -38,7 +79,10 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.repository == 'hamed-vasheghani/QuizForge-AI' &&
       github.repository_id == '1307099196' &&
-      github.run_attempt == 1
+      github.run_attempt == 1 &&
+      github.actor == 'hamed-vasheghani' &&
+      github.triggering_actor == 'hamed-vasheghani' &&
+      inputs.confirmation == 'deploy-function-grading'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -49,7 +93,7 @@ jobs:
       cancel-in-progress: false
     env:
       AWS_EC2_METADATA_DISABLED: "true"
-      LIGHTSAIL_ADMIN_IPV4_CIDR: ${{ secrets.LIGHTSAIL_ADMIN_IPV4_CIDR }}
+      FRONTEND_GRADING_CONFIRMATION: ${{ inputs.confirmation }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,23 +104,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Read pinned application candidate
-        id: release
-        run: |
-          python - <<'PY'
-          import json, os, re
-          from pathlib import Path
-          lock=json.loads(Path("scripts/production/lightsail/release-lock.json").read_text())
-          sha=lock["application_candidate_sha"]
-          assert re.fullmatch(r"[0-9a-f]{40}",sha)
-          with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8") as out:
-              out.write("application_sha="+sha+"\n")
-          PY
       - uses: actions/checkout@v7
         with:
-          ref: ${{ steps.release.outputs.application_sha }}
+          ref: e6c64fb0d444360d4e6e3e678ed13ba11519ae06
+          sparse-checkout: frontend
           path: application-candidate
           persist-credentials: false
+      - name: Verify approved dispatch and grading source before AWS
+        run: |
+          test "$(git -C application-candidate rev-parse HEAD)" = "e6c64fb0d444360d4e6e3e678ed13ba11519ae06"
+          python -c 'from scripts.production.lightsail.frontend_hotfix import require_frontend_dispatch; require_frontend_dispatch()'
       - name: Install locked AWS SDK dependencies
         run: python -m pip install --require-hashes -r scripts/production/requirements.lock
       - name: Assume frontend-correction-only cloud boundary
@@ -124,11 +161,14 @@ jobs:
           PY
           tar -C "$RUNNER_TEMP/frontend-build/dist" -czf "$RUNNER_TEMP/frontend-hotfix.tar.gz" .
       - name: Atomically replace only the live frontend and verify HTTPS
+        env:
+          LIGHTSAIL_ADMIN_IPV4_CIDR: ${{ secrets.LIGHTSAIL_ADMIN_IPV4_CIDR }}
         run: >-
           python -m scripts.production.lightsail.frontend_hotfix
           "$RUNNER_TEMP/frontend-hotfix.tar.gz"
           "$(cat "$RUNNER_TEMP/frontend.tree")"
           scripts/production/lightsail/ssh-host-pins.json
+          "$RUNNER_TEMP/lightsail-public.json"
       - name: Remove private build material
         if: always()
         run: |
