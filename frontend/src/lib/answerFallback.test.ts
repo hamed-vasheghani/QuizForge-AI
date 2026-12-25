@@ -5,8 +5,9 @@ import {
   buildAiAnswerReviewCase,
   shouldRequestAiAnswerReview,
 } from './answerFallback.ts'
-import type {
-  ShortAnswerGrade,
+import {
+  gradeShortAnswer,
+  type ShortAnswerGrade,
 } from './shortAnswerGrader.ts'
 
 const conceptQuestion = {
@@ -141,6 +142,76 @@ assert.equal(
 assert.equal(
   reviewCase?.answer_groups.length,
   1,
+)
+
+const functionQuestion = {
+  ...conceptQuestion,
+  question: 'What additional function does the skeletal system have?',
+  correct_answer: 'Protects the body',
+  accepted_answers: [],
+  grading: {
+    ...conceptQuestion.grading,
+    answer_groups: [['Protects the body']],
+  },
+}
+
+for (const answer of ['tea or coffee', '5/6', 'apples without oranges', 'Support']) {
+  const result = gradeShortAnswer(functionQuestion, answer)
+  assert.equal(result.correct, false)
+  assert.equal(shouldRequestAiAnswerReview(functionQuestion, answer, result), false)
+}
+const ambiguous = 'Protection or support'
+const ambiguousGrade = gradeShortAnswer(functionQuestion, ambiguous)
+assert.equal(ambiguousGrade.correct, false)
+assert.equal(shouldRequestAiAnswerReview(functionQuestion, ambiguous, ambiguousGrade), true)
+
+for (const [answer, expected] of [
+  ['Protection', true],
+  ['Protection.', true],
+  ['Protection'.padEnd(2000), true],
+  ['Protection'.padEnd(2001), false],
+  ['Protect', true],
+  ['Protecting', true],
+  ['Protective', false],
+  ['Overprotection', false],
+  ['Filtering', false],
+  ['pro', false],
+  ['', false],
+]) {
+  assert.equal(
+    shouldRequestAiAnswerReview(functionQuestion, answer, grade()),
+    expected,
+    answer,
+  )
+}
+for (const [phrase, answer] of [
+  ['Regulates temperature', 'Regulation'],
+  ['Transport', 'Transports'],
+  ['Protection', 'Protects'],
+  ['Supports the body', 'Support'],
+  ['Regulate temperature', 'Regulating'],
+]) {
+  const item = {
+    ...functionQuestion,
+    correct_answer: phrase,
+    grading: { ...functionQuestion.grading, answer_groups: [[phrase]] },
+  }
+  assert.equal(shouldRequestAiAnswerReview(item, answer, grade()), true)
+}
+for (const overrides of [
+  { grading_version: 1 },
+  { grading_mode: 'numeric' },
+  { grading_mode: 'exact' },
+]) {
+  const item = {
+    ...functionQuestion,
+    grading: { ...functionQuestion.grading, ...overrides },
+  }
+  assert.equal(shouldRequestAiAnswerReview(item, 'Protection', grade()), false)
+}
+assert.equal(
+  shouldRequestAiAnswerReview(functionQuestion, 'Protection', grade({ correct: true })),
+  false,
 )
 
 console.log(

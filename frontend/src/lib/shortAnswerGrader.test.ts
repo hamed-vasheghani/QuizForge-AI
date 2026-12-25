@@ -188,6 +188,123 @@ assertEqual(
   true,
 )
 
+// A function-name question can use a full verbal rubric alias. The bounded
+// equivalence covers a concise label without requiring a repeated predicate.
+const protectionFunction = {
+  ...singleConceptQuestion('Protects the body'),
+  question: 'A student claims that the skeletal system only supports the body. What additional function from the study material should the student name?',
+}
+
+for (const answer of ['Protection', 'protection.', 'PROTECTING', 'Protects the body',
+  'protect the body', 'Protection of the body', 'The skeletal system protects the body']) {
+  const grade = gradeShortAnswer(protectionFunction, answer)
+  assertEqual(grade.correct, true)
+  assertEqual(grade.matchedGroups, 1)
+  assertEqual(grade.requiredGroups, 1)
+  assertEqual(grade.borderline, false)
+}
+
+for (const answer of ['Support', 'Protecshun', 'Protects the heart', 'Protection of the lungs',
+  'Protection or movement', 'No protection', 'Protection but not support', 'Protection and digestion',
+  'Protection, protection', 'Protection/support', 'Protection and supports the body']) {
+  assertEqual(gradeShortAnswer(protectionFunction, answer).correct, false)
+}
+
+const twoFunctions: ShortAnswerQuestion = {
+  ...protectionFunction,
+  question: 'What two functions does the skeletal system perform? Give both in any order.',
+  correct_answer: 'Supports the body and protects the body',
+  accepted_answers: ['Supports the body and protects the body'],
+  grading: {
+    ...protectionFunction.grading!,
+    answer_groups: [['Supports the body'], ['Protects the body']],
+    required_group_count: 2,
+  },
+}
+
+for (const answer of ['Support', 'Protection', 'Support the body']) {
+  const grade = gradeShortAnswer(twoFunctions, answer)
+  assertEqual(grade.correct, false)
+  assertEqual(grade.matchedGroups, 1)
+  assertEqual(grade.requiredGroups, 2)
+  assertEqual(grade.borderline, false)
+}
+
+for (const answer of ['Support and protection', 'Protection and support', 'Support, protection',
+  'Protection, and support.', 'Supports the body and protects the body', 'Protecting and support the body',
+  'Supports the body and protets the body']) {
+  const grade = gradeShortAnswer(twoFunctions, answer)
+  assertEqual(grade.correct, true)
+  assertEqual(grade.matchedGroups, 2)
+  assertEqual(grade.requiredGroups, 2)
+}
+
+for (const answer of ['Support or protection', 'Supports the body or protects the body',
+  'Support without protection', 'Support and not protection', 'Neither support nor protection',
+  'Support/protection', 'Support protection', 'Support and support', 'Support and supports the body',
+  'Support and protection and digestion', 'Support, protection,', 'Support. and protection']) {
+  assertEqual(gradeShortAnswer(twoFunctions, answer).correct, false)
+}
+
+// Exact non-mapped aliases are still usable alongside a supported concise label.
+const functionWithExistingAlias: ShortAnswerQuestion = {
+  ...twoFunctions,
+  correct_answer: 'Supports the body and mineral storage',
+  accepted_answers: ['Supports the body and mineral storage'],
+  grading: { ...twoFunctions.grading!, answer_groups: [['Supports the body'], ['mineral storage']] },
+}
+assertEqual(gradeShortAnswer(functionWithExistingAlias, 'Mineral storage and support').correct, true)
+assertEqual(gradeShortAnswer(functionWithExistingAlias, 'Supports the body and mineral storag').correct, true)
+assertEqual(gradeShortAnswer(functionWithExistingAlias, 'Support and extra mineral storage').correct, false)
+assertEqual(gradeShortAnswer(functionWithExistingAlias, 'Mineral and support').correct, false)
+
+const movementFunction: ShortAnswerQuestion = {
+  ...singleConceptQuestion('Enables movement'),
+  question: 'Identify one role of the structure.',
+}
+assertEqual(gradeShortAnswer(movementFunction, 'Movement').correct, true)
+assertEqual(gradeShortAnswer(movementFunction, 'Movement of blood').correct, false)
+
+// Do not discard specific objects or generalize when the prompt asks for a
+// different target. An ambiguous mapped label cannot count twice.
+for (const stem of [undefined, 'Which organ protects the body?', 'What does the structure protect?',
+  'How does the body get protection?', 'What does this structure do?',
+  'What function does the structure perform, and which organ is involved?',
+  'What function does the structure not perform?']) {
+  assertEqual(gradeShortAnswer({ ...protectionFunction, question: stem }, 'Protection').correct, false)
+}
+for (const alias of ['Protects the heart and lungs', 'Protects the skin from injury',
+  'Supports the arch', 'Supports the body against a specific force']) {
+  const question = { ...singleConceptQuestion(alias), question: 'What is the function of the structure?' }
+  assertEqual(gradeShortAnswer(question, 'Protection').correct, false)
+  assertEqual(gradeShortAnswer(question, 'Support').correct, false)
+  assertEqual(gradeShortAnswer(question, alias).correct, true)
+}
+const duplicateFunctionLabel = {
+  ...twoFunctions,
+  grading: { ...twoFunctions.grading!, answer_groups: [['Supports the body'], ['Supporting the body']] },
+}
+assertEqual(gradeShortAnswer(duplicateFunctionLabel, 'Support').correct, false)
+assertEqual(gradeShortAnswer(duplicateFunctionLabel, 'Support').matchedGroups, 0)
+
+for (const qualifier of ['in that order', 'in reverse order', 'in order', 'in sequence',
+  'in chronological order', 'first support followed by protection']) {
+  const question = { ...twoFunctions, question: 'Name the two functions ' + qualifier + '.' }
+  assertEqual(gradeShortAnswer(question, 'Protection and support').correct, false)
+}
+const unordered = { ...twoFunctions, question: 'Name two functions in order to refute that claim.' }
+assertEqual(gradeShortAnswer(unordered, 'Protection and support').correct, true)
+for (const task of ['? Explain how each helps the organs.', ' and why?',
+  ' and give one example for each.', '? Name one associated organ.', '? Which organ is involved?']) {
+  const question = { ...twoFunctions, question: 'Name two functions of the skeletal system' + task }
+  assertEqual(gradeShortAnswer(question, 'Protection and support').correct, false)
+}
+
+const negativeFunction = { ...singleConceptQuestion('Does not protect the body'),
+  question: 'What function does the structure not perform?' }
+assertEqual(gradeShortAnswer(negativeFunction, 'Does not protect the body').correct, true)
+assertEqual(gradeShortAnswer(negativeFunction, 'Protection').correct, false)
+
 const numericQuestion: ShortAnswerQuestion = {
   correct_answer: '84.2%',
   accepted_answers: [

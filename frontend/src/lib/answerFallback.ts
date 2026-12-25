@@ -25,13 +25,24 @@ export type AiAnswerReviewCase =
 function meaningfulTokens(
   value: string,
 ) {
-  return new Set(
-    normalizeShortAnswer(value)
-      .split(' ')
-      .filter(
-        (token) => token.length >= 4,
-      ),
-  )
+  const tokens = new Set<string>()
+  for (const raw of normalizeShortAnswer(value).split(' ')) {
+    const token = raw.replace(/\.$/, '')
+    if (token.length < 4) continue
+    tokens.add(token)
+    // These forms only nominate an answer for semantic review. They never
+    // give credit or replace a required concept. Keep exact whole roots,
+    // e.g. protects / protection, transports / transport, regulates / regulation.
+    const form = /^([a-z]{4,}?)(s|ing|ion)$/.exec(token)
+    if (form) {
+      const [, root, suffix] = form
+      tokens.add(root)
+      if (suffix === 'ing' || suffix === 'ion') {
+        tokens.add(root + 'e')
+      }
+    }
+  }
+  return tokens
 }
 
 function hasRubricTokenOverlap(
@@ -110,6 +121,7 @@ export function shouldRequestAiAnswerReview(
 
   if (
     deterministicGrade.correct ||
+    answer.length > 2000 ||
     !grading ||
     grading.grading_version < 2 ||
     grading.grading_mode !== 'concepts'

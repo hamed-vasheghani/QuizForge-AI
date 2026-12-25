@@ -17,6 +17,7 @@ export type ShortAnswerGradingSpec = {
 }
 
 export type ShortAnswerQuestion = {
+  question?: string
   correct_answer: string
   accepted_answers: string[]
   grading?: ShortAnswerGradingSpec
@@ -340,6 +341,129 @@ function gradeLegacyAnswer(
   }
 }
 
+// Explicit, bounded linguistic equivalences for naming broad functions. Do not
+// stem arbitrary verbs or discard a specific object (e.g. "protects the heart").
+const FUNCTION_LABELS = new Map<string, string>([
+  ...[
+    'support', 'supports', 'supporting',
+    'support the body', 'supports the body', 'supporting the body',
+    'support body', 'supports body', 'supporting body',
+    'support of the body', 'body support',
+  ].map((phrase) => [phrase, 'support'] as const),
+  ...[
+    'protection', 'protect', 'protects', 'protecting',
+    'protect the body', 'protects the body', 'protecting the body',
+    'protect body', 'protects body', 'protecting body',
+    'protection of the body', 'body protection',
+  ].map((phrase) => [phrase, 'protection'] as const),
+  ...[
+    'movement', 'move', 'moves', 'moving',
+    'enable movement', 'enables movement', 'enabling movement',
+    'allow movement', 'allows movement', 'allowing movement',
+  ].map((phrase) => [phrase, 'movement'] as const),
+])
+
+const NON_POSITIVE_FUNCTION_TEXT = /\b(?:not|no|never|without|or|either|neither|nor|except|instead|but|cannot|cant|dont|doesnt|isnt|arent|wasnt|werent|didnt)\b|n['’]t\b/i
+
+function asksForFunctionLabel(stem: string | undefined) {
+  if (!stem) return false
+
+  // A preceding scenario may contain assertions. Look at the actual request,
+  // not a mention of "function" anywhere in that scenario.
+  const clauses = stem.replace(/\bgive both in any order\b/gi, '')
+    .split(/[.!?]+/).map((part) => part.trim()).filter(Boolean)
+  const prompts = clauses.filter((clause) =>
+    /^(?:(?:what|which)\s+(?:(?:is|are|was|were)\s+)?|(?:name|identify|give|list|state)\s+)(?:(?:the|a|an|any|one|two|three|four|five|another|additional|other|main|primary|key|major|basic|general|important)\s+){0,5}(?:functions?|roles?)\b/i.test(clause.trim()),
+  )
+  if (prompts.length !== 1 || prompts[0] !== clauses.at(-1) || (stem.match(/\?/g) ?? []).length > 1) return false
+
+  const prompt = prompts[0]
+  return !NON_POSITIVE_FUNCTION_TEXT.test(prompt) &&
+    !/\b(?:why|how|explain|describe|justify|compare|examples?|reasoning|evidence)\b/i.test(stem) &&
+    !/\b(?:respectively|sequence|order(?:ed)?)\b/i.test(
+      stem.replace(/\bin\s+(?:any\s+order|order\s+(?:to|for))\b/gi, ''),
+    ) &&
+    !/\bfirst\b[^?]*\b(?:second|then|followed\s+by)\b/i.test(stem) &&
+    !/\b(?:functions?|roles?)\s+and\b|(?:\band\b|[,;])\s*(?:and\s+)?(?:what|which|who|when|where|name|identify|give|state|list)\b/i.test(prompt)
+}
+
+function plainFunctionPhrase(value: string) {
+  const phrase = value.trim().toLowerCase().replace(/\.$/, '').trim()
+  return /^[a-z]+(?:[ \t]+[a-z]+)*$/.test(phrase)
+    ? phrase.replace(/[ \t]+/g, ' ')
+    : null
+}
+
+function boundedFunctionLabel(value: string) {
+  const phrase = plainFunctionPhrase(value)
+  return phrase === null ? undefined : FUNCTION_LABELS.get(phrase)
+}
+
+type FunctionListMatch = { matchedGroups: number; ambiguous: boolean }
+
+function matchesFunctionItem(phrase: string, alias: string) {
+  const expected = plainFunctionPhrase(alias)
+  if (expected === null) return false
+  const label = FUNCTION_LABELS.get(phrase)
+  if (label !== undefined && FUNCTION_LABELS.has(expected)) {
+    return FUNCTION_LABELS.get(expected) === label
+  }
+  // Preserve spelling tolerance only against the original whole phrase.
+  // Never manufacture a new fuzzy alias from an inferred label.
+  const tokens = phrase.split(' ')
+  const reference = expected.split(' ')
+  return tokens.length === reference.length && sequenceMatches(tokens, reference)
+}
+
+function matchConciseFunctionList(
+  question: ShortAnswerQuestion,
+  answer: string,
+  groups: string[][],
+): FunctionListMatch | null {
+  if (!asksForFunctionLabel(question.question) ||
+      !groups.some((group) => group.some((alias) => boundedFunctionLabel(alias) !== undefined)) ||
+      [question.correct_answer, ...groups.flat()].some((alias) => NON_POSITIVE_FUNCTION_TEXT.test(alias))) {
+    return null
+  }
+
+  // Do not promote alternative, qualified, or negated answers. The existing
+  // rubric may otherwise find a positive token inside a contradictory phrase.
+  if (NON_POSITIVE_FUNCTION_TEXT.test(answer) || /[/|]/.test(answer)) {
+    return { matchedGroups: 0, ambiguous: true }
+  }
+
+  const text = answer.trim().toLowerCase().replace(/\.$/, '').trim()
+  const parts = text.split(/\s*,\s*(?:and\s+)?|\s+and\s+/)
+  const phrases = parts.map((part) => part.includes('.') ? null : plainFunctionPhrase(part))
+  const labels = phrases.map((phrase) => phrase === null ? undefined : FUNCTION_LABELS.get(phrase))
+  if (!labels.some((label) => label !== undefined)) {
+    // Two or more bare labels without a list separator do not establish an
+    // explicit unordered list, even if an older substring alias could match.
+    const words = plainFunctionPhrase(text)?.split(' ') ?? []
+    if (words.length > 1 && words.every((word) => FUNCTION_LABELS.has(word))) {
+      return { matchedGroups: 0, ambiguous: true }
+    }
+    // Preserve the prior matcher for full prose and other genuine aliases;
+    // only the concise function-label path gains this exact-list equivalence.
+    return null
+  }
+
+  const matched = new Set<number>()
+  for (let index = 0; index < phrases.length; index += 1) {
+    const phrase = phrases[index]
+    if (phrase === null) return { matchedGroups: 0, ambiguous: true }
+    const candidates = groups.flatMap((group, groupIndex) =>
+      group.some((alias) => matchesFunctionItem(phrase, alias))
+        ? [groupIndex] : [],
+    )
+    if (candidates.length !== 1 || matched.has(candidates[0])) {
+      return { matchedGroups: 0, ambiguous: true }
+    }
+    matched.add(candidates[0])
+  }
+  return { matchedGroups: matched.size, ambiguous: false }
+}
+
 function gradeConceptAnswer(
   question: ShortAnswerQuestion,
   answer: string,
@@ -369,26 +493,33 @@ function gradeConceptAnswer(
     groups.length,
   )
 
-  const matchedGroups = groups.filter(
+  const functionList = grading.grading_version === 2
+    ? matchConciseFunctionList(question, answer, groups)
+    : null
+  const matchedGroups = functionList?.matchedGroups ?? groups.filter(
     (group) =>
       group.some((alias) =>
         aliasMatches(answer, alias),
       ),
   ).length
 
-  const borderline =
-    hasUnexpectedNegation(
+  const unexpectedNegation = hasUnexpectedNegation(
       answer,
       question.correct_answer,
     )
+  // Ambiguous lists already have zero matches. Only relevant overlap or
+  // the existing negation check should route them into semantic review.
+  const borderline = unexpectedNegation
 
   const correct =
     matchedGroups >= requiredGroups &&
     !borderline
 
-  const feedback = borderline
+  const feedback = unexpectedNegation
     ? 'The answer contains negation, so its meaning is ambiguous for automatic grading.'
-    : `Matched ${matchedGroups} of ${requiredGroups} required concepts.`
+    : functionList?.ambiguous
+      ? 'Name each requested function once and separate multiple answers with commas or “and”.'
+      : `Matched ${matchedGroups} of ${requiredGroups} required concepts.`
 
   return {
     correct,
