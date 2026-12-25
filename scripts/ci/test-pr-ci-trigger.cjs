@@ -106,10 +106,14 @@ for (const [workflow, job, confirmation] of [
       } else if (workflow === 'lightsail-frontend-hotfix') {
         expected.push("github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'")
         assert.doesNotMatch(header, /^  push:$|secrets\./m)
+        const probe = fs.readFileSync(path.join(path.dirname(workflowPath), 'lightsail-ssh-host-trust-probe.yml'), 'utf8')
+        assert.match(probe, /^      group: quizforge-lightsail-ssh-host-trust-probe$/m)
+        assert.ok(header.includes("&& 'quizforge-lightsail-ssh-host-trust-probe' || format('frontend-check-{0}', github.run_id)"))
+        assert.match(section, /^      group: quizforge-permanent-existing-release-promotion$/m)
         assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
         const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
         assert.ok(beforeAws.length < section.length)
-        const candidate = 'e6c64fb0d444360d4e6e3e678ed13ba11519ae06'
+        const candidate = '783391c4bf1d463967aff581fc9f3af91160f335'
         for (const jobSource of [header, beforeAws]) {
           assert.deepEqual(jobSource.match(/^          ref: .+$/gm), ['          ref: ' + candidate])
           assert.match(jobSource, /^          sparse-checkout: frontend\n          path: application-candidate\n          persist-credentials: false$/m)

@@ -127,6 +127,53 @@ class ControllerTests(unittest.TestCase):
         self.client.close_instance_public_ports.assert_called_once()
         self.assertTrue(json.loads(self.report.read_text())["baseline_firewall_restored"])
 
+    def check_remote_cleanup(self):
+        commands = self.command.call_args_list
+        uploaded = commands[0].args[0][-1].split(":", 1)[1]
+        self.assertRegex(uploaded, r"^/tmp/quizforge-frontend-hotfix-[0-9a-f]{32}\.tar\.gz$")
+        cleanup = commands[-1]
+        self.assertEqual(cleanup.args[0][0], "ssh")
+        self.assertIn("StrictHostKeyChecking=yes", cleanup.args[0])
+        self.assertEqual(cleanup.args[0][-5:], ["ubuntu@192.0.2.88", "rm", "-f", "--", uploaded])
+        self.assertNotIn("sudo", cleanup.args[0])
+        self.assertLessEqual(cleanup.kwargs["timeout"], 20)
+        self.assertEqual(cleanup.kwargs["stdin"], subprocess.DEVNULL)
+        self.client.close_instance_public_ports.assert_called_once()
+        report = json.loads(self.report.read_text())
+        self.assertTrue(report["baseline_firewall_restored"])
+        self.assertEqual(report["result"], "hotfix_failed")
+        return report
+
+    def test_failed_scp_removes_only_the_random_archive(self):
+        self.command.side_effect = [subprocess.CalledProcessError(1, "scp"), Mock()]
+        self.assertEqual(hotfix.main(), 1)
+        report = self.check_remote_cleanup()
+        self.assertTrue(report["archive_cleanup_verified"])
+        self.assertFalse(report["frontend_replacement_attempted"])
+        self.assertEqual(self.command.call_count, 2)
+
+    def test_failed_ssh_and_cleanup_preserve_original_failure_and_close_firewall(self):
+        self.command.side_effect = [
+            Mock(), subprocess.CalledProcessError(34, "ssh", output="QF_PEER_DRIFT=1\n"),
+            subprocess.TimeoutExpired("ssh", 20),
+        ]
+        self.assertEqual(hotfix.main(), 1)
+        report = self.check_remote_cleanup()
+        self.assertFalse(report["archive_cleanup_verified"])
+        self.assertTrue(report["peer_drift_detected"])
+        self.assertEqual(report["error_code"], "REMOTE_FRONTEND_PEER_DRIFT")
+        self.assertEqual(self.command.call_count, 3)
+
+    def test_peer_drift_and_rollback_failure_both_reported(self):
+        self.command.side_effect = [
+            Mock(), subprocess.CalledProcessError(71, "ssh", output="QF_PEER_DRIFT=1\n"), Mock(),
+        ]
+        self.assertEqual(hotfix.main(), 1)
+        report = self.check_remote_cleanup()
+        self.assertTrue(report["archive_cleanup_verified"])
+        self.assertTrue(report["peer_drift_detected"])
+        self.assertEqual(report["error_code"], "REMOTE_FRONTEND_ROLLBACK_FAILED")
+
     def test_unverified_cleanup_or_unexpected_firewall_fails(self):
         self.ports.side_effect = [self.baseline, self.opened, self.opened]
         self.assertEqual(hotfix.main(), 1)
@@ -148,8 +195,13 @@ class FrontendSwapTests(unittest.TestCase):
     curl() {
       [ "$fault" != https-rollback ] || return 1
       case "${!#}" in
-        https://api.quizfromnotes.com/api/health) printf 200 ;;
-        https://quizfromnotes.com/) cat "$live/index.html" ;;
+        https://api.quizfromnotes.com/api/health)
+          if [ "$fault" = api-outage ]; then return 1; fi
+          if [ "$fault" = peer-drift ]; then touch drifted; fi
+          printf 200 ;;
+        https://quizfromnotes.com/)
+          if [ "$(cat "$live/index.html")" = original ]; then touch original-verified; fi
+          cat "$live/index.html" ;;
         https://quizfromnotes.com/assets/grading-123.js)
           if [ "$fault" = stale-asset ]; then cat "$live/index.html"; else cat "$live/assets/grading-123.js"; fi ;;
         *) return 1 ;;
@@ -164,15 +216,21 @@ class FrontendSwapTests(unittest.TestCase):
           '{{.Config.User}}') echo "10001:10001" ;;
           '{{json .Config.Entrypoint}} {{json .Config.Cmd}}') printf 'sha256:%064d\n' 8 ;;
           '{{json .Mounts}}')
-            printf '[{"Type":"bind","Source":"%s","Destination":"/srv","RW":%s},{"Type":"bind","Source":"%s","Destination":"/etc/caddy/Caddyfile","RW":false}]\n' \
-              "$live" "$([ "$fault" = writable ] && echo true || echo false)" "$release/Caddyfile" ;;
+            local data="$PWD/caddy-data" config_dir="$PWD/caddy-config" data_rw=true config_rw=true
+            if [ "$fault" = data-ro ]; then data_rw=false; fi
+            if [ "$fault" = config-ro ]; then config_rw=false; fi
+            if [ "$fault" = data-drift ]; then data="$PWD/caddy-config"; fi
+            if [ "$fault" = config-drift ]; then config_dir="$PWD/caddy-data"; fi
+            printf '[{"Type":"bind","Source":"%s","Destination":"/srv","RW":%s},{"Type":"bind","Source":"%s","Destination":"/etc/caddy/Caddyfile","RW":false},{"Type":"bind","Source":"%s","Destination":"/data","RW":%s},{"Type":"bind","Source":"%s","Destination":"/config","RW":%s}]\n' \
+              "$live" "$([ "$fault" = writable ] && echo true || echo false)" "$release/Caddyfile" \
+              "$(readlink -e "$data")" "$data_rw" "$(readlink -e "$config_dir")" "$config_rw" ;;
           '{{.Image}}') printf 'sha256:%064d\n' 8 ;;
           '{{.Id}}') if [ -e restarted ]; then sha256sum restarted | cut -d' ' -f1; else printf '%064d\n' 1; fi ;;
           '{{.State.Status}}') echo running ;;
           *) return 1 ;;
         esac
       elif [ "$1" = compose ] && [ "$4" = ps ]; then
-        printf '%064d\n' 1 2 3 4 5
+        if [ -e drifted ]; then printf '%064d\n' 1 2 3 4 6; else printf '%064d\n' 1 2 3 4 5; fi
       elif [ "$1" = compose ] && [ "$4" = up ]; then
         [ "$*" = "compose -f $compose up -d --pull never --no-build --force-recreate --no-deps web" ] || return 1
         cat "$live/index.html" >> restarted
@@ -190,7 +248,8 @@ class FrontendSwapTests(unittest.TestCase):
     }
     mv() {
       if [ "$3" = "$stage" ] && [ "$fault" != success ] &&
-          [ "$fault" != candidate-start ] && [ "$fault" != https-rollback ] && [ "$fault" != stale-asset ]; then
+          [ "$fault" != candidate-start ] && [ "$fault" != https-rollback ] && [ "$fault" != stale-asset ] &&
+          [ "$fault" != peer-drift ] && [ "$fault" != api-outage ]; then
         if [ "$fault" = conflict ]; then
           mkdir "$live"
           echo unrelated > "$live/index.html"
@@ -211,6 +270,8 @@ class FrontendSwapTests(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.live = self.root / "frontend"
         self.live.mkdir()
+        (self.root / "caddy-data").mkdir()
+        (self.root / "caddy-config").mkdir()
         (self.live / "index.html").write_text("original\n")
         self.original = self.live.stat().st_ino
         self.sha = "84460039f45557c48cec0baf79e9e961ab96af23"
@@ -234,7 +295,7 @@ class FrontendSwapTests(unittest.TestCase):
             "logging": {"driver": "local", "options": {"max-size": "5m", "max-file": "2"}},
             "ports": ["80:8080", "443:8443"], "environment": {"XDG_DATA_HOME": "/data", "XDG_CONFIG_HOME": "/config"},
             "volumes": ["./Caddyfile:/etc/caddy/Caddyfile:ro", f"{self.live}:/srv:ro",
-                        "/var/lib/quizforge/caddy-data:/data", "/var/lib/quizforge/caddy-config:/config"],
+                        f"{self.root}/caddy-data:/data", f"{self.root}/caddy-config:/config"],
             "depends_on": {name: {"condition":"service_healthy"} for name in ("api", "identity")},
         }
         self.compose.write_text(json.dumps({"name":"quizforge-production", "services":services}))
@@ -270,6 +331,7 @@ class FrontendSwapTests(unittest.TestCase):
 
     def apply(self, fault, expected_code):
         script = REMOTE_APPLY.replace("/opt/quizforge/", f"{self.root}/").replace("/etc/quizforge/", "./")
+        script = script.replace("/var/lib/quizforge/", f"{self.root}/")
         self.assertNotIn("/opt/", script)
         self.assertNotIn("/etc/quizforge/", script)
         result = subprocess.run(
@@ -279,6 +341,7 @@ class FrontendSwapTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expected_code, result.stderr)
         self.assertEqual("QF_RESULT=" in result.stdout, expected_code == 0)
+        self.assertEqual("QF_PEER_DRIFT=1" in result.stdout, fault == "peer-drift")
         stage = self.root / f".frontend-hotfix-{self.tree}"
         if fault == "https-rollback":
             mounted = (self.root / "mounted").read_text().strip()
@@ -395,6 +458,35 @@ class FrontendSwapTests(unittest.TestCase):
 
     def test_stale_served_javascript_forces_checked_rollback(self):
         self.apply("stale-asset", 1)
+        self.assertEqual(self.live.stat().st_ino, self.original)
+        self.assertEqual((self.root / "restarted").read_text(),
+                         (self.root / "index.html").read_text() + "original\n")
+
+    def test_drift_in_either_writable_mount_stops_before_swap(self):
+        for fault in ("data-ro", "config-ro", "data-drift", "config-drift"):
+            with self.subTest(fault=fault):
+                self.package()
+                self.apply(fault, 1)
+                self.assertEqual(self.live.stat().st_ino, self.original)
+                self.assertFalse((self.root / "restarted").exists())
+
+    def test_canonical_mount_source_may_resolve_through_symlink(self):
+        data = self.root / "caddy-data"
+        data.rename(self.root / "real-data")
+        data.symlink_to(self.root / "real-data")
+        self.apply("success", 0)
+
+    def test_peer_change_during_candidate_verification_allows_ui_recovery(self):
+        self.apply("peer-drift", 34)
+        self.assertTrue((self.root / "drifted").exists())
+        self.assertTrue((self.root / "original-verified").exists())
+        self.assertEqual(self.live.stat().st_ino, self.original)
+        self.assertEqual((self.root / "restarted").read_text(),
+                         (self.root / "index.html").read_text() + "original\n")
+
+    def test_api_outage_fails_apply_but_still_verifies_restored_ui(self):
+        self.apply("api-outage", 1)
+        self.assertTrue((self.root / "original-verified").exists())
         self.assertEqual(self.live.stat().st_ino, self.original)
         self.assertEqual((self.root / "restarted").read_text(),
                          (self.root / "index.html").read_text() + "original\n")

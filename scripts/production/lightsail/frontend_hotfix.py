@@ -55,6 +55,7 @@ stage="/opt/quizforge/.frontend-hotfix-$expected"
 backup="/opt/quizforge/.frontend-rollback-$expected"
 swap_started=0
 candidate_started=0
+peer_drift=0
 original_target=
 
 absent() {
@@ -169,10 +170,19 @@ check_web() {
     python3 - "$live" "$release/Caddyfile" "$(docker inspect --format '{{json .Mounts}}' "$web")" <<'PY'
 import json, sys
 from pathlib import Path
-mounts = {m["Destination"]:m for m in json.loads(sys.argv[3])}
-for destination, source in zip(("/srv", "/etc/caddy/Caddyfile"), sys.argv[1:3]):
+items = json.loads(sys.argv[3])
+mounts = {m["Destination"]:m for m in items}
+if len(mounts) != len(items):
+    raise ValueError("Ambiguous web mount")
+for destination, source, writable in (
+    ("/srv", sys.argv[1], False),
+    ("/etc/caddy/Caddyfile", sys.argv[2], False),
+    ("/data", "/var/lib/quizforge/caddy-data", True),
+    ("/config", "/var/lib/quizforge/caddy-config", True),
+):
     mount = mounts[destination]
-    if (mount["Type"] != "bind" or mount["RW"] is not False
+    if (mount["Type"] != "bind" or mount["RW"] is not writable
+            or (writable and not Path(source).is_dir())
             or not Path(mount["Source"]).samefile(source)):
         raise ValueError("Unexpected live web mount")
 PY
@@ -183,8 +193,16 @@ peer_ids() {
 check_release() {
   [ "$(readlink -e -- "$current")" = "$release" ] && [ ! -L "$compose" ] &&
     [ "$(sha256sum -- "$compose" "$release/Caddyfile")" = "$config" ] &&
-    [ "$(docker image inspect --format '{{.Id}}' "$web_image")" = "$image_id" ] &&
-    [ "$(peer_ids)" = "$peers" ]
+    [ "$(docker image inspect --format '{{.Id}}' "$web_image")" = "$image_id" ]
+}
+# A changed backend stops the candidate. It must not prevent restoration
+# of the old UI against the same pinned Caddy configuration and image.
+check_peers() {
+  local observed
+  if ! observed="$(peer_ids)" || [ "$observed" != "$peers" ]; then
+    peer_drift=1
+    return 34
+  fi
 }
 check_web
 previous_web="$(docker inspect --format '{{.Id}}' "$web")"
@@ -207,7 +225,9 @@ mkdir -m 0755 -- "$stage"
 stage_id="$(stat -c '%d:%i' -- "$stage")"
 
 restart_web() {
+  local mode="$1"
   check_release || return 1
+  if [ "$mode" = apply ]; then check_peers || return 34; fi
   docker compose -f "$compose" up -d --pull never --no-build --force-recreate --no-deps web >/dev/null || return 1
   for _ in $(seq 1 30); do
     state="$(docker inspect --format '{{.State.Status}}' quizforge-production-web-1 2>/dev/null || true)"
@@ -219,6 +239,7 @@ restart_web() {
   [[ "$new_web" =~ ^[0-9a-f]{64}$ ]] && [ "$new_web" != "$previous_web" ] &&
     check_web && check_release || return 1
   previous_web="$new_web"
+  if [ "$mode" = apply ]; then check_peers || return 34; fi
 }
 
 # Compare served bytes as well as status. Caddy can return index.html with
@@ -233,12 +254,20 @@ verify_https() {
   local asset="$1" deadline=$((SECONDS+60))
   for _ in $(seq 1 30); do
     [ "$SECONDS" -lt "$deadline" ] || break
-    if frontend_matches "" index.html &&
-      { [ -z "$asset" ] || frontend_matches "assets/$asset" "assets/$asset"; } &&
-      [ "$(curl --noproxy '*' --silent --fail --max-time 4 --output /dev/null --write-out '%{http_code}' \
-          --resolve api.quizfromnotes.com:443:127.0.0.1 https://api.quizfromnotes.com/api/health)" = 200 ]; then
-      check_web && check_release
-      return $?
+    if [ -n "$asset" ]; then check_peers || return 34; fi
+    if frontend_matches "" index.html; then
+      # Rollback must verify the original UI even during an API outage.
+      if [ -z "$asset" ]; then
+        check_web && check_release
+        return $?
+      fi
+      if frontend_matches "assets/$asset" "assets/$asset" &&
+        [ "$(curl --noproxy '*' --silent --fail --max-time 4 --output /dev/null --write-out '%{http_code}' \
+            --resolve api.quizfromnotes.com:443:127.0.0.1 https://api.quizfromnotes.com/api/health)" = 200 ]; then
+        check_web && check_release || return 1
+        check_peers || return 34
+        return 0
+      fi
     fi
     sleep 1
   done
@@ -253,14 +282,16 @@ restore_frontend() {
     move_directory "$live" "$stage" "$stage_id" || return 1
   fi
   move_directory "$backup" "$live" "$original_id" &&
-    test -s "$live/index.html" && restart_web && verify_https ""
+    test -s "$live/index.html" && restart_web rollback && verify_https ""
 }
 
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ] && [ "$swap_started" -eq 1 ]; then
     restore_frontend || status=71
+    check_peers || { [ "$status" -eq 71 ] || status=34; }
   fi
+  if [ "$peer_drift" -eq 1 ]; then echo QF_PEER_DRIFT=1; fi
   # A failed rollback may leave Caddy serving the candidate via a bind mount.
   if { [ "$status" -ne 71 ] || [ "$candidate_started" -eq 0 ]; } && same_directory "$stage" "$stage_id"; then
     rm -rf -- "$stage" || { [ "$status" -ne 0 ] || status=1; }
@@ -333,13 +364,14 @@ find "$stage" -type d -exec chmod 0755 {} +
 find "$stage" -type f -exec chmod 0644 {} +
 
 check_release
+check_peers
 check_web
 test "$(docker inspect --format '{{.Id}}' "$web")" = "$previous_web"
 swap_started=1
 move_directory "$live" "$backup" "$original_id"
 move_directory "$stage" "$live" "$stage_id"
 candidate_started=1
-restart_web
+restart_web apply
 
 verify_https "$asset"
 
@@ -541,15 +573,34 @@ def main() -> int:
         report["error_code"] = "AWS_FRONTEND_HOTFIX_FAILED"
         report["aws_error_code"] = safe_code(error.response.get("Error", {}).get("Code"))
     except subprocess.CalledProcessError as error:
-        report["error_code"] = (
-            "REMOTE_FRONTEND_ROLLBACK_FAILED" if error.returncode == 71 else "REMOTE_FRONTEND_HOTFIX_FAILED"
-        )
+        report["error_code"] = "REMOTE_FRONTEND_HOTFIX_FAILED"
+        if report["frontend_replacement_attempted"]:
+            report["peer_drift_detected"] = error.returncode == 34 or (
+                isinstance(error.stdout, str) and "QF_PEER_DRIFT=1" in error.stdout.splitlines()
+            )
+            if error.returncode == 71:
+                report["error_code"] = "REMOTE_FRONTEND_ROLLBACK_FAILED"
+            elif report["peer_drift_detected"]:
+                report["error_code"] = "REMOTE_FRONTEND_PEER_DRIFT"
         report["remote_return_code"] = error.returncode
     except subprocess.TimeoutExpired:
         report["error_code"] = "FRONTEND_HOTFIX_TIMEOUT"
     except Exception as error:
         report["error_code"] = safe_code(type(error).__name__, "PRIVATE_FRONTEND_HOTFIX_FAILED")
     finally:
+        # SCP may leave a partial file, and a failed SSH invocation may never
+        # reach trap installation. Use the pinned, unprivileged session only.
+        if remote_archive is not None and report["result"] != "cognito_frontend_hotfix_verified":
+            try:
+                subprocess.run(
+                    ssh_command(key, cert, hosts, username, ip, "rm", "-f", "--", remote_archive),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=20, env={"PATH": os.defpath}, check=True,
+                )
+                report["archive_cleanup_verified"] = True
+            except BaseException:
+                # Keep the original failure and still close the exact SSH rule.
+                report["archive_cleanup_verified"] = False
         if lightsail is not None and runner:
             try:
                 lightsail.close_instance_public_ports(
