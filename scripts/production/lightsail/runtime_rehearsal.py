@@ -6,6 +6,7 @@ key, public certificate issuance, source data or AWS connection are used.
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -156,6 +157,16 @@ else: raise AssertionError('Gateway did not start')
         compose('run', '--rm', '--no-deps', 'web', 'caddy', 'validate', '--config', '/etc/caddy/Caddyfile')
         # Validate production HTTPS syntax above, then exercise routing locally
         # with automatic certificate issuance disabled and no DNS changes.
+        if stack['services']['web']['ports'] != ['80:8080', '443:8443']:
+            raise AssertionError('Production web port mappings changed')
+        # Bind only the disposable rehearsal proxy to ephemeral loopback ports;
+        # hosted runners may already have listeners on host ports 80 and 443.
+        stack['services']['web']['ports'] = [
+            {'target': 8080, 'host_ip': '127.0.0.1'},
+            {'target': 8443, 'host_ip': '127.0.0.1'},
+        ]
+        (root/'compose.json').write_text(json.dumps(stack))
+        compose('config', '--quiet')
         caddy = (root/'Caddyfile').read_text().replace('{\n    admin off', '{\n    auto_https off\n    admin off', 1)
         caddy = caddy.replace('\nquizfromnotes.com {', '\nhttp://quizfromnotes.com:8080 {')
         caddy = caddy.replace('\napi.quizfromnotes.com {', '\nhttp://api.quizfromnotes.com:8080 {')
@@ -164,9 +175,14 @@ else: raise AssertionError('Gateway did not start')
         site.mkdir(parents=True, exist_ok=True)
         (site/'index.html').write_text('<!doctype html><title>Synthetic release</title>')
         compose('up', '-d', 'web')
+        binding = run(*command, 'port', 'web', '8080', stdout=subprocess.PIPE, text=True, timeout=10).stdout.strip()
+        match = re.fullmatch(r'127\.0\.0\.1:([0-9]{1,5})', binding)
+        if not match or not 1 <= int(match[1]) <= 65535:
+            raise AssertionError('Expected one valid loopback rehearsal web port')
+        web_url = f'http://127.0.0.1:{int(match[1])}'
         for attempt in range(30):
             try:
-                with urlopen(Request('http://127.0.0.1/api/health', headers={'Host': 'api.quizfromnotes.com'}), timeout=2) as response:
+                with urlopen(Request(web_url + '/api/health', headers={'Host': 'api.quizfromnotes.com'}), timeout=2) as response:
                     assert response.status == 200
                     assert response.headers['Cache-Control'] == 'no-store'
                 break
@@ -174,7 +190,7 @@ else: raise AssertionError('Gateway did not start')
                 time.sleep(1)
         else:
             raise AssertionError('Web proxy did not become ready')
-        with urlopen(Request('http://127.0.0.1/auth/callback', headers={'Host': 'quizfromnotes.com'}), timeout=2) as response:
+        with urlopen(Request(web_url + '/auth/callback', headers={'Host': 'quizfromnotes.com'}), timeout=2) as response:
             assert b'Synthetic release' in response.read(256)
             assert "frame-ancestors 'none'" in response.headers['Content-Security-Policy']
         compose('restart', 'api', 'guard')
