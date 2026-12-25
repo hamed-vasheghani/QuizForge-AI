@@ -36,8 +36,8 @@ ORIGINAL_SHAS = {
 }
 MODULES = tuple(ORIGINAL_SHAS)
 PATCH_SHAS = {
-    "quiz_service.py": "8007985d459dd34f0fdb93776048408bc8d5e600eadeaafaed09dfd343e6d66c",
-    "cache_identity.py": "22d37643c98f4beed55f6f5730e0b22bce79438be9931e8a77ba37b584164b59",
+    "quiz_service.py": "99584ff60f85efc6e4a47460f1c3d4e0e6dec5d74308cd0d5c0a341c4f50d9e4",
+    "cache_identity.py": "86ad636251a6b5392306d00a0f4a936df7aa574c678871dbc0dcc0cd32b7ebbc",
     "answer_review.py": "7700cb46c6a16771625709221fd518a5f0df91c5c9725ee85c16f4d800407cfb",
 }
 MAX_PAYLOAD = 131072
@@ -164,12 +164,12 @@ check_practice(False, [] if targeted else missed)
 # Verify explicit missed-question linkage, cache keys and ordered pairs without Redis or HTTP.
 TARGETED_CHECK = r"""
 check_practice(True, missed)
-for avoided in ("", "[]", json.dumps(missed)):
+for avoided in ("", "[]", "[ ]", '["  "]', json.dumps(missed)):
     arguments = dict(cache_version="v1",user_id="synthetic",pdf_sha256="1"*64,
         question_count=5,difficulty="hard",question_type="short_answer",
         focus_pages="2,3",focus_question_types="short_answer",avoid_questions=avoided,content_type="application/pdf")
     expected_key = dict(arguments)
-    if avoided not in ("", "[]"):
+    if avoided == json.dumps(missed):
         expected_key["practice_revision"] = 2
     encoded = json.dumps(expected_key,sort_keys=True,separators=(",",":")).encode()
     assert cache.build_quiz_cache_key_from_sha(**arguments) == "quizforge:quiz-cache:" + hashlib.sha256(encoded).hexdigest()
@@ -601,7 +601,7 @@ def api_check(stack: dict, cid: str, api_env: tuple[FileState, ...], patched: bo
     probe = ("targeted = True\n" if patched else "targeted = False\n") + SOURCE_CHECK + PRACTICE_CHECK
     if patched:
         probe += TARGETED_CHECK
-    host.exec_python(cid, probe, data=json.dumps(PATCH_SHAS if patched else ORIGINAL_SHAS).encode())
+    host.exec_python(cid, probe, data=json.dumps(PATCH_SHAS if patched else ORIGINAL_SHAS).encode(), timeout=30)
     return image
 
 

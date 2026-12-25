@@ -1,5 +1,6 @@
 """Synthetic host transaction and file safety tests; no live Docker or AWS."""
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,7 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(remote.api_check(stack, IDS["api"], (), patched), API_IMAGE)
                 execute.assert_called_once()
                 cid, probe = execute.call_args.args
+                self.assertEqual(execute.call_args.kwargs["timeout"], 30)
                 self.assertEqual(cid, IDS["api"])
                 compile(probe, "<synthetic-container-probe>", "exec")
                 self.assertEqual(json.loads(execute.call_args.kwargs["data"]),
@@ -221,6 +223,32 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertIn("question_count=5", probe)
                 self.assertEqual(remote.TARGETED_CHECK in probe, patched)
                 self.assertTrue(probe.startswith(f"targeted = {patched!r}\n"))
+
+    def test_targeted_probe_exercises_linkage_cache_and_grading(self):
+        def key(**request):
+            if json.loads(request['avoid_questions'] or '[]') == ['missed']:
+                request['practice_revision'] = 2
+            encoded = json.dumps(request, sort_keys=True, separators=(',', ':')).encode()
+            return 'quizforge:quiz-cache:' + hashlib.sha256(encoded).hexdigest()
+
+        practice = Mock()
+        cache = Mock()
+        cache.build_quiz_cache_key_from_sha.side_effect = key
+        review = Mock()
+        review._ordered_identification_verdict.side_effect = ['correct', 'incorrect', None]
+        context = dict(json=json, hashlib=hashlib, check_practice=practice, missed=['missed'],
+                       cache=cache, review=review)
+        exec(remote.TARGETED_CHECK, context)
+        practice.assert_called_once_with(True, ['missed'])
+        self.assertEqual(cache.build_quiz_cache_key_from_sha.call_count, 5)
+        self.assertEqual([c.kwargs['student_answer'] for c in review.AnswerReviewCase.call_args_list],
+                         ['Heart and stomach', 'Stomach and heart', 'Heart'])
+        review._ordered_identification_verdict.side_effect = ['correct', 'correct', None]
+        with self.assertRaises(AssertionError):
+            exec(remote.TARGETED_CHECK, context)
+        cache.build_quiz_cache_key_from_sha.side_effect = lambda **request: 'stale'
+        with self.assertRaises(AssertionError):
+            exec(remote.TARGETED_CHECK, context)
 
     def test_idempotent_mode_and_exact_drift_refusal(self):
         before = before_state()

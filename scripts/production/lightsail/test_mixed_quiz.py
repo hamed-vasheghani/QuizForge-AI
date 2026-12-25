@@ -241,7 +241,7 @@ class WorkflowTests(unittest.TestCase):
                      "github.repository == 'hamed-vasheghani/QuizForge-AI'", "github.repository_id == '1307099196'",
                      "github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'",
                      "github.run_attempt == 1", "group: quizforge-permanent-existing-release-promotion",
-                     "ref: 51f97b54ad0549f72fa7fa411234c3c86da8bcf0", "sparse-checkout: |",
+                     "ref: d1cce212d68843cce800df18ee7a3efe14e9af64", "sparse-checkout: |",
                      "/backend/quiz_service.py", "/backend/cache_identity.py", "/backend/answer_review.py"):
             self.assertIn(line, operation)
         condition = operation.split("    if: >-\n")[1].split("\n    runs-on:")[0]

@@ -89,7 +89,7 @@ for (const [workflow, job, confirmation] of [
       assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
       const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
       assert.ok(beforeAws.length < section.length)
-      assert.match(beforeAws, /^          ref: 51f97b54ad0549f72fa7fa411234c3c86da8bcf0$/m)
+      assert.match(beforeAws, /^          ref: d1cce212d68843cce800df18ee7a3efe14e9af64$/m)
       assert.match(beforeAws, /from scripts\.production\.lightsail\.mixed_quiz import reviewed_request; reviewed_request\(\)/)
       const modes = ['inspect', 'apply', 'rollback'].map(mode =>
         `(inputs.mode == '${mode}' && inputs.confirmation == '${mode}-targeted-practice')`)
