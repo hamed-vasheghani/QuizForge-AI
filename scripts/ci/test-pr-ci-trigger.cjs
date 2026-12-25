@@ -41,7 +41,7 @@ for (const [workflow, job, confirmation] of [
   ['lightsail-app-stage', 'stage'],
   ['lightsail-backup-timer-activation', 'activate'],
   ['lightsail-database-migrations', 'migrate'],
-  ['lightsail-frontend-hotfix', 'deploy'],
+  ['lightsail-frontend-hotfix', 'deploy', 'deploy-function-grading'],
   ['lightsail-manual-control', 'control'],
   ['lightsail-mixed-quiz', 'operate'],
   ['lightsail-openai-key-rotation', 'rotate', 'rotate-production-openai-key'],
@@ -103,6 +103,24 @@ for (const [workflow, job, confirmation] of [
         assert.ok(beforeAws.length < section.length, 'expected the registration AWS sessions')
         assert.match(beforeAws, /^          require_registration_context\(\)$/m)
         assert.equal((section.match(/^          REGISTRATION_CONFIRMATION: \$\{\{ inputs\.confirmation \}\}$/gm) || []).length, 2)
+      } else if (workflow === 'lightsail-frontend-hotfix') {
+        expected.push("github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'")
+        assert.doesNotMatch(header, /^  push:$|secrets\./m)
+        const probe = fs.readFileSync(path.join(path.dirname(workflowPath), 'lightsail-ssh-host-trust-probe.yml'), 'utf8')
+        assert.match(probe, /^      group: quizforge-lightsail-ssh-host-trust-probe$/m)
+        assert.ok(header.includes("&& 'quizforge-lightsail-ssh-host-trust-probe' || format('frontend-check-{0}', github.run_id)"))
+        assert.match(section, /^      group: quizforge-permanent-existing-release-promotion$/m)
+        assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
+        const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
+        assert.ok(beforeAws.length < section.length)
+        const candidate = '783391c4bf1d463967aff581fc9f3af91160f335'
+        for (const jobSource of [header, beforeAws]) {
+          assert.deepEqual(jobSource.match(/^          ref: .+$/gm), ['          ref: ' + candidate])
+          assert.match(jobSource, /^          sparse-checkout: frontend\n          path: application-candidate\n          persist-credentials: false$/m)
+        }
+        assert.ok(beforeAws.includes('test "$(git -C application-candidate rev-parse HEAD)" = "' + candidate + '"'))
+        assert.match(beforeAws, /import require_frontend_dispatch; require_frontend_dispatch\(\)/)
+        assert.match(beforeAws, /^      FRONTEND_GRADING_CONFIRMATION: \$\{\{ inputs\.confirmation \}\}$/m)
       } else if (workflow === 'lightsail-openai-key-rotation') {
         assert.doesNotMatch(header, /^  push:$/m)
         assert.match(header, /^      - "scripts\/production\/lightsail\/manual_dispatch\.py"$/m)
