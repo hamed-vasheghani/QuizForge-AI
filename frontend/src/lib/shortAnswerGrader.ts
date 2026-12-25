@@ -365,26 +365,31 @@ const FUNCTION_LABELS = new Map<string, string>([
 
 const NON_POSITIVE_FUNCTION_TEXT = /\b(?:not|no|never|without|or|either|neither|nor|except|instead|but|cannot|cant|dont|doesnt|isnt|arent|wasnt|werent|didnt)\b|n['’]t\b/i
 
+// A name is sufficient only for a simple, unordered identification task.
+// Constrain the entire request, including modifiers after the subject.
+const FUNCTION_REQUEST = /^(?:(?:what|which) (?:(?:is|are|was|were) )?|(?:name|identify|give|list|state) )(?:(?:the|a|an|any|one|two|three|four|five|another|additional|other|main|primary|key|major|basic|general|important) ){0,5}(?:functions?|roles?)\b/
+const NEEDS_DETAIL = /\b(?:why|how|with|and|plus|include\w*|including|expla\w*|describ\w*|descript\w*|elaborat\w*|detail\w*|justif\w*|compar\w*|examples?|reasons?|reasoning|evidence|illustrat\w*|discuss\w*|rationale\w*)\b/
+const NEEDS_ORDER = /\b(?:respectively|sequen\w*|order\w*|chronolog\w*|alphabet\w*|numerical\w*|ascend\w*|descend\w*|reverse\w*|first|second|then|followed by|rank\w*)\b/
+
 function asksForFunctionLabel(stem: string | undefined) {
   if (!stem) return false
+  const text = stem.toLowerCase().trim().replace(/\s+/g, ' ')
+    .replace(/\b(?:give both )?in any order[.!?]?$/, '')
+    .replace(/\bin order (to|for)\b/g, '$1')
+  const clauses = text.split(/[.!?]+/).map((part) => part.trim()).filter(Boolean)
+  const prompt = clauses.pop()
+  if (!prompt || !FUNCTION_REQUEST.test(prompt) || NON_POSITIVE_FUNCTION_TEXT.test(prompt)) return false
+  // A preceding scenario may state a claim, but not assign a second task.
+  if (clauses.some((part) => /^(?:what|which|who|where|when|name|identify|give|list|state)\b/.test(part)) ||
+      (text.match(/\?/g) ?? []).length > 1 || NEEDS_ORDER.test(text) || NEEDS_DETAIL.test(prompt)) return false
+  if (clauses.some((part) => /\b(?:expla\w*|describ\w*|justif\w*|elaborat\w*|examples?|evidence|why|how)\b/.test(part))) return false
 
-  // A preceding scenario may contain assertions. Look at the actual request,
-  // not a mention of "function" anywhere in that scenario.
-  const clauses = stem.replace(/\bgive both in any order\b/gi, '')
-    .split(/[.!?]+/).map((part) => part.trim()).filter(Boolean)
-  const prompts = clauses.filter((clause) =>
-    /^(?:(?:what|which)\s+(?:(?:is|are|was|were)\s+)?|(?:name|identify|give|list|state)\s+)(?:(?:the|a|an|any|one|two|three|four|five|another|additional|other|main|primary|key|major|basic|general|important)\s+){0,5}(?:functions?|roles?)\b/i.test(clause.trim()),
-  )
-  if (prompts.length !== 1 || prompts[0] !== clauses.at(-1) || (stem.match(/\?/g) ?? []).length > 1) return false
-
-  const prompt = prompts[0]
-  return !NON_POSITIVE_FUNCTION_TEXT.test(prompt) &&
-    !/\b(?:why|how|explain|describe|justify|compare|examples?|reasoning|evidence)\b/i.test(stem) &&
-    !/\b(?:respectively|sequence|order(?:ed)?)\b/i.test(
-      stem.replace(/\bin\s+(?:any\s+order|order\s+(?:to|for))\b/gi, ''),
-    ) &&
-    !/\bfirst\b[^?]*\b(?:second|then|followed\s+by)\b/i.test(stem) &&
-    !/\b(?:functions?|roles?)\s+and\b|(?:\band\b|[,;])\s*(?:and\s+)?(?:what|which|who|when|where|name|identify|give|state|list)\b/i.test(prompt)
+  const rest = prompt.replace(FUNCTION_REQUEST, '').trim()
+  return !rest ||
+    /^(?:of|for) (?:[a-z-]+ ){0,4}[a-z-]+$/.test(rest) ||
+    /^(?:do|does|did|can) (?:[a-z-]+ ){1,5}(?:perform|serve|provide|have|play|fulfill)$/.test(rest) ||
+    /^(?:from (?:[a-z-]+ ){1,5})?(?:should|can|must|could) (?:[a-z-]+ ){1,4}(?:name|identify|give|list|state)$/.test(rest) ||
+    /^to (?:refute|correct|challenge) (?:this|that|the) (?:claim|statement)$/.test(rest)
 }
 
 function plainFunctionPhrase(value: string) {

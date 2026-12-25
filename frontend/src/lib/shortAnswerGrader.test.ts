@@ -288,13 +288,16 @@ assertEqual(gradeShortAnswer(duplicateFunctionLabel, 'Support').correct, false)
 assertEqual(gradeShortAnswer(duplicateFunctionLabel, 'Support').matchedGroups, 0)
 
 for (const qualifier of ['in that order', 'in reverse order', 'in order', 'in sequence',
-  'in chronological order', 'first support followed by protection']) {
+  'in chronological order', 'first support followed by protection', 'sequentially',
+  'chronologically', 'from first to last', 'in reverse', 'alphabetically']) {
   const question = { ...twoFunctions, question: 'Name the two functions ' + qualifier + '.' }
   assertEqual(gradeShortAnswer(question, 'Protection and support').correct, false)
 }
 const unordered = { ...twoFunctions, question: 'Name two functions in order to refute that claim.' }
 assertEqual(gradeShortAnswer(unordered, 'Protection and support').correct, true)
 for (const task of ['? Explain how each helps the organs.', ' and why?',
+  ' with an explanation of each.', ' with brief explanations.', ' and elaborate.',
+  ' giving reasons for each.', ' including a justification.', ' in detail.',
   ' and give one example for each.', '? Name one associated organ.', '? Which organ is involved?']) {
   const question = { ...twoFunctions, question: 'Name two functions of the skeletal system' + task }
   assertEqual(gradeShortAnswer(question, 'Protection and support').correct, false)
