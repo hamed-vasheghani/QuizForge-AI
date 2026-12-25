@@ -57,6 +57,20 @@ def build_document_cache_key_from_sha(
     )
 
 
+def _has_missed_questions(raw: str) -> bool:
+    # Keep the original wire representation in the key. Only the practice
+    # revision depends on the decoded list. Request validation happens later.
+    if not raw or raw == "[]":
+        return False
+    try:
+        items = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(items, list)
+            and all(isinstance(item, str) for item in items)
+            and any(item.strip() for item in items))
+
+
 def build_quiz_cache_key_from_sha(
     *,
     cache_version: str,
@@ -70,6 +84,9 @@ def build_quiz_cache_key_from_sha(
     avoid_questions: str,
     content_type: str | None,
 ):
+    # Retain ordinary quiz/PDF cache hits. Older follow-ups may have used only
+    # the selected pages even when the user supplied specific missed questions.
+    missed = avoid_questions.strip()
     return _build_cache_key(
         prefix=QUIZ_CACHE_PREFIX,
         request_data={
@@ -82,6 +99,7 @@ def build_quiz_cache_key_from_sha(
             "question_type": question_type.strip().lower(),
             "focus_pages": focus_pages.strip(),
             "focus_question_types": focus_question_types.strip(),
-            "avoid_questions": avoid_questions.strip(),
+            "avoid_questions": missed,
+            **({"practice_revision": 2} if _has_missed_questions(missed) else {}),
         },
     )

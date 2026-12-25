@@ -113,6 +113,30 @@ def test_quiz_cache_key_keeps_existing_fingerprint():
     )
 
 
+def test_empty_miss_encodings_keep_their_own_original_cache_keys():
+    for wire, fingerprint in (
+        ('[ ]', '73f938e89d34da5b65607e981960f877eabb8550555fde1be6a416e42955faae'),
+        ('["  "]', '0ed7472d0a5196c6da6ad2b2ed19c4fad87faed7ef406a84f047cd091cd882ef'),
+        ('', 'd850fb20a330383d67ac20b7a830da30e4f97298e59524bdde7a6350597fcab6'),
+    ):
+        kwargs = {**quiz_key_kwargs(), 'avoid_questions': wire}
+        assert build_quiz_identity(cache_version='v1', **kwargs) == 'quizforge:quiz-cache:' + fingerprint
+
+
+def test_missed_question_practice_no_longer_replays_page_only_quizzes():
+    kwargs = quiz_key_kwargs()
+    kwargs["avoid_questions"] = '["Which organs protect the brain?"]'
+    key = build_quiz_identity(cache_version="v1", **kwargs)
+    assert key != (
+        "quizforge:quiz-cache:"
+        "f8069212dedc39e5609733507fe281bd4738888013147aed004b45e16accfbfc"
+    )
+    assert key == redis_integration.build_quiz_cache_key_from_sha(**kwargs)
+    assert key == processed_documents.build_quiz_cache_key_from_sha(**kwargs)
+    for field, value in (("user_id", "user-2"), ("avoid_questions", '["Another topic?"]')):
+        assert build_quiz_identity(cache_version="v1", **{**kwargs, field: value}) != key
+
+
 def test_runtime_cache_versions_feed_canonical_helpers():
     document_key = build_document_identity(
         cache_version=(
