@@ -182,12 +182,14 @@ function levenshteinDistance(
   return previous[second.length]
 }
 
-// A two-edit prefix change can reverse meaning. Require the rest of the
+// A short prefix change can reverse meaning. Require the rest of the
 // word to match exactly, and limit in-/de- swaps to increase/decrease.
 function hasOpposingPrefix(word: string, other: string) {
-  if (/^hypo[a-z]{5,}\.?$/.test(word) && other === `hyper${word.slice(4)}`) return true
-  if (/^increas[a-z]+\.?$/.test(word) && other === `de${word.slice(2)}`) return true
-  return /^(?:in|un|de)[a-z]{5,}\.?$/.test(word) && other === word.slice(2)
+  if (/^hypo[a-z]{5,}$/.test(word) && other === `hyper${word.slice(4)}`) return true
+  if (/^increas[a-z]+$/.test(word) && other === `de${word.slice(2)}`) return true
+  if (!/^[a-z]{5,}$/.test(other)) return false
+  if (word === `a${other}`) return !/^[aeiou]/.test(other)
+  return word.slice(2) === other && /^(?:in|un|de|im[bmp]|irr|ill|an[aeiou])/.test(word)
 }
 
 function tokenMatches(
@@ -203,9 +205,14 @@ function tokenMatches(
     expectedToken.length,
   )
 
-  if (minimumLength < 6 ||
-      hasOpposingPrefix(userToken, expectedToken) ||
-      hasOpposingPrefix(expectedToken, userToken)) {
+  if (minimumLength < 6) {
+    return false
+  }
+
+  // Ignore one terminal period only for the opposition check.
+  const word = userToken.replace(/\.$/, '')
+  const reference = expectedToken.replace(/\.$/, '')
+  if (hasOpposingPrefix(word, reference) || hasOpposingPrefix(reference, word)) {
     return false
   }
 

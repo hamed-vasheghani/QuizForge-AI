@@ -215,12 +215,24 @@ for (const [first, second] of [
   ['activation', 'inactivation'],
   ['activated', 'deactivated'],
   ['regulated', 'unregulated'],
+  ['practical', 'impractical'],
+  ['permeable', 'impermeable'],
+  ['mobilized', 'immobilized'],
+  ['legitimate', 'illegitimate'],
+  ['reversible', 'irreversible'],
+  ['responsible', 'irresponsible'],
+  ['typical', 'atypical'],
+  ['symptomatic', 'asymptomatic'],
+  ['aerobic', 'anaerobic'],
 ]) {
   for (const [expected, opposite] of [[first, second], [second, first]]) {
     const item = singleConceptQuestion(expected)
     for (const suffix of ['', '.']) {
       assertEqual(gradeShortAnswer(item, expected + suffix).correct, true)
       assertEqual(gradeShortAnswer(item, opposite + suffix).correct, false)
+      assertEqual(gradeShortAnswer(
+        singleConceptQuestion(expected + ' change'), opposite + ' change' + suffix,
+      ).correct, false)
       assertEqual(gradeShortAnswer({
         ...item,
         grading: { ...item.grading!, answer_groups: [[expected, opposite]] },
