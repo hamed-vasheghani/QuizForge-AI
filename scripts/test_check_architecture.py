@@ -24,6 +24,15 @@ class ArchitectureCheckTests(unittest.TestCase):
             filename.write_text(source, encoding="utf-8")
         return root
 
+    def test_design_checks_run_inside_required_changes_job(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        changes = workflow.split("  changes:\n", 1)[1].split("  architecture:\n", 1)[0]
+        self.assertNotRegex(changes, r"(?m)^\s+(?:if|continue-on-error):")
+        self.assertIn("          python3 -B scripts/ci/check_design_rules.py", changes.splitlines())
+        self.assertIn("          python3 -B -m unittest -v scripts.ci.test_design_rules "
+                      "scripts.ci.test_quiz_consistency", changes.splitlines())
+        self.assertIn("CHANGES_RESULT: ${{ needs.changes.result }}", workflow)
+
     def test_current_boundaries_pass(self):
         self.assertEqual(check_repository(self.make_repo()), [])
 

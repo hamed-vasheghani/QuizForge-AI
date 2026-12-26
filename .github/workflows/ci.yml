@@ -16,6 +16,8 @@ on:
       - ".python-version"
       - "render.yaml"
       - ".github/workflows/ci.yml"
+      - "scripts/ci/*design_rules.py"
+      - "scripts/ci/test_quiz_consistency.py"
       - ".github/workflows/deployment-smoke.yml"
       - ".github/workflows/authenticated-canary.yml"
   pull_request:
@@ -95,6 +97,14 @@ jobs:
           echo "backend=${backend}" >> "${GITHUB_OUTPUT}"
           echo "frontend=${frontend}" >> "${GITHUB_OUTPUT}"
           echo "playwright=${playwright}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify shared rules, feature impact and quiz consistency
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -B scripts/ci/check_design_rules.py
+          python3 -B -m unittest -v scripts.ci.test_design_rules scripts.ci.test_quiz_consistency
 
   architecture:
     name: Architecture boundaries

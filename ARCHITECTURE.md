@@ -4,6 +4,8 @@ This document defines the repository boundaries that keep QuizForge safe to exte
 
 ## Principles
 
+Apply the [three required design rules](AGENTS.md#required-design-rules) and [verify ownership, impact and behaviour](docs/design-rules.md) for product changes.
+
 1. Prefer a modular monolith until measured scaling evidence justifies a service split.
 2. Give each feature one clear owner and a small public surface.
 3. Keep business rules independent of delivery frameworks and infrastructure where practical.
