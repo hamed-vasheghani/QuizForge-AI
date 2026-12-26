@@ -13,6 +13,7 @@ import {
 import {
   buildAiAnswerReviewKey,
 } from './answerFallback.ts'
+import { isHistoryQuestionCorrect } from './historyQuestionGrader.ts'
 
 const gradingNone = {
   grading_version: 2,
@@ -103,6 +104,29 @@ const practice = {
   ],
 }
 const practiceAnswers = ['Lungs and heart', 'Support', 'Heart', 'Protection', 'Skeletal system']
+
+// The same generated concept question can be answered in a Mixed quiz,
+// practised on its own and rescored from saved history.
+const organs = practice.questions[0]
+const mixed = { ...quiz, questions: [multipleChoice, organs] }
+for (const answer of ['Heart and lungs', 'Heart and lungs.', '  Lungs, heart.  ']) {
+  assert.equal(calculateAttemptScore(mixed, [1, answer], {}), 2)
+  assert.equal(calculateAttemptScore(practice, [answer, ...practiceAnswers.slice(1)], {}), 4)
+  assert.deepEqual(getIncorrectQuestionIndexes(mixed, [1, answer], {}), [])
+  assert.deepEqual(buildAttemptReviewCases(mixed, [1, answer], [1]), [])
+  assert.equal(isHistoryQuestionCorrect(organs, answer), true)
+}
+for (const answer of [
+  'Heart.', 'Heart or lungs.', 'Heart but not lungs.', 'Heart without lungs.',
+  'Heart and heart and lungs.', 'Heart and lungs..',
+]) {
+  assert.equal(calculateAttemptScore(mixed, [1, answer], {}), 1)
+  assert.equal(calculateAttemptScore(practice, [answer, ...practiceAnswers.slice(1)], {}), 3)
+  assert.equal(isHistoryQuestionCorrect(organs, answer), false)
+}
+const [partialReview] = buildAttemptReviewCases(mixed, [1, 'Heart.'], [1])
+assert.equal(partialReview.student_answer, 'Heart.')
+
 assert.equal(calculateAttemptScore(practice, practiceAnswers, {}), 4)
 assert.deepEqual(getIncorrectQuestionIndexes(practice, practiceAnswers, {}), [1])
 assert.deepEqual(

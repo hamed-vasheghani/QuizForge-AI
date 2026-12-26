@@ -404,7 +404,7 @@ function boundedFunctionLabel(value: string) {
   return phrase === null ? undefined : FUNCTION_LABELS.get(phrase)
 }
 
-type FunctionListMatch = { matchedGroups: number; ambiguous: boolean }
+type ConceptListMatch = { matchedGroups: number; ambiguous: boolean }
 
 function matchesFunctionItem(phrase: string, alias: string) {
   const expected = plainFunctionPhrase(alias)
@@ -424,7 +424,7 @@ function matchConciseFunctionList(
   question: ShortAnswerQuestion,
   answer: string,
   groups: string[][],
-): FunctionListMatch | null {
+): ConceptListMatch | null {
   if (!asksForFunctionLabel(question.question) ||
       !groups.some((group) => group.some((alias) => boundedFunctionLabel(alias) !== undefined)) ||
       [question.correct_answer, ...groups.flat()].some((alias) => NON_POSITIVE_FUNCTION_TEXT.test(alias))) {
@@ -453,12 +453,19 @@ function matchConciseFunctionList(
     return null
   }
 
+  return matchDistinctConcepts(phrases, groups, matchesFunctionItem)
+}
+
+function matchDistinctConcepts(
+  phrases: (string | null)[],
+  groups: string[][],
+  matches: (phrase: string, alias: string) => boolean,
+): ConceptListMatch {
   const matched = new Set<number>()
-  for (let index = 0; index < phrases.length; index += 1) {
-    const phrase = phrases[index]
+  for (const phrase of phrases) {
     if (phrase === null) return { matchedGroups: 0, ambiguous: true }
     const candidates = groups.flatMap((group, groupIndex) =>
-      group.some((alias) => matchesFunctionItem(phrase, alias))
+      group.some((alias) => matches(phrase, alias))
         ? [groupIndex] : [],
     )
     if (candidates.length !== 1 || matched.has(candidates[0])) {
@@ -467,6 +474,25 @@ function matchConciseFunctionList(
     matched.add(candidates[0])
   }
   return { matchedGroups: matched.size, ambiguous: false }
+}
+
+// A sentence-ending period may hide the last concept. Only award additional
+// credit for a complete literal answer, never for a new fuzzy substring match.
+function matchPeriodTerminatedConcepts(answer: string, groups: string[][], required: number) {
+  const text = answer.trim()
+  if (!/^[A-Z]?[a-z]+(?:,?[ \t]+[A-Z]?[a-z]+)*\.$/.test(text) ||
+      !/[a-zA-Z]{3}\.$/.test(text) || NON_POSITIVE_FUNCTION_TEXT.test(text) ||
+      /\b(?:unless|rather|only|minus|exclude|excluding|excluded|versus|vs)\b/i.test(text)) return 0
+
+  const candidate = text.slice(0, -1).toLowerCase().replace(/[ \t]+/g, ' ')
+  const literal = (phrase: string, alias: string) =>
+    /^[A-Z]?[a-z]+(?:[ \t]+[A-Z]?[a-z]+)*$/.test(alias) &&
+    phrase === alias.toLowerCase().replace(/[ \t]+/g, ' ')
+  if (required === 1 && matchDistinctConcepts([candidate], groups, literal).matchedGroups === 1) {
+    return 1
+  }
+  const parts = candidate.split(/, (?:and )?| and /)
+  return matchDistinctConcepts(parts, groups, literal).matchedGroups
 }
 
 function gradeConceptAnswer(
@@ -501,12 +527,16 @@ function gradeConceptAnswer(
   const functionList = grading.grading_version === 2
     ? matchConciseFunctionList(question, answer, groups)
     : null
-  const matchedGroups = functionList?.matchedGroups ?? groups.filter(
+  let matchedGroups = functionList?.matchedGroups ?? groups.filter(
     (group) =>
       group.some((alias) =>
         aliasMatches(answer, alias),
       ),
   ).length
+  if (functionList === null && matchedGroups < requiredGroups && grading.grading_version === 2) {
+    const literalMatches = matchPeriodTerminatedConcepts(answer, groups, requiredGroups)
+    if (literalMatches >= requiredGroups) matchedGroups = literalMatches
+  }
 
   const unexpectedNegation = hasUnexpectedNegation(
       answer,

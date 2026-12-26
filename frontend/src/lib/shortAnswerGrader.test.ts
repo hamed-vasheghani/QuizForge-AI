@@ -172,6 +172,29 @@ assertEqual(
   true,
 )
 
+for (const [alias, answer, expected] of [
+  ['brain', 'Brain.', true],
+  ['rib cage', 'Rib cage.', true],
+  ['rib cage', 'Rib Cage.', true],
+  ['heart and lungs', 'Heart and lungs.', true],
+  ['brain', 'Braim.', false],
+  ['brain', 'Not brain.', false],
+  ['brain', 'brain..', false],
+  ['brain', 'extra brain.', false],
+  ['ATP', 'ATP.', false],
+  ['ATP', 'atp.', false],
+  ['S1.2', 'S1.2.', false],
+  ['A.B.', 'A.B.', true],
+] as const) {
+  assertEqual(gradeShortAnswer(singleConceptQuestion(alias), answer).correct, expected)
+}
+
+const ambiguousOrgan = singleConceptQuestion('lungs')
+assertEqual(gradeShortAnswer({
+  ...ambiguousOrgan,
+  grading: { ...ambiguousOrgan.grading!, answer_groups: [['lungs'], ['lungs']] },
+}, 'Lungs.').correct, false)
+
 assertEqual(
   gradeShortAnswer(
     singleConceptQuestion('learning'),
@@ -406,6 +429,8 @@ const exactQuestion: ShortAnswerQuestion = {
     numeric_unit: '',
   },
 }
+
+assertEqual(gradeShortAnswer(exactQuestion, 'HTTP 404.').correct, false)
 
 assertEqual(
   gradeShortAnswer(
