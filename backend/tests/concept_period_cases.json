@@ -1,0 +1,17 @@
+[
+  {"answer":"Heart and lungs.", "groups":[["heart"],["lungs"]], "complete":true},
+  {"answer":"Lungs, heart.", "groups":[["heart"],["LUNGS"]], "complete":true},
+  {"answer":"Research and development and cost.", "groups":[["research and development"],["cost"]], "complete":true},
+  {"answer":"Cause and effect, time.", "groups":[["time"],["cause and effect"]], "complete":true},
+  {"answer":"T-cell.", "groups":[["T-cell"]], "complete":true},
+  {"answer":"Short-term.", "groups":[["short-term"]], "complete":true},
+  {"answer":"Heart.", "groups":[["heart"],["lungs"]], "complete":false},
+  {"answer":"Heart or lungs.", "groups":[["heart"],["lungs"]], "complete":false},
+  {"answer":"Heart and lungs..", "groups":[["heart"],["lungs"]], "complete":false},
+  {"answer":"Research and development or cost.", "groups":[["research and development"],["cost"]], "complete":false},
+  {"answer":"Research and cost.", "groups":[["research and development"],["cost"]], "complete":false},
+  {"answer":"T-cell and T-cell.", "groups":[["T-cell"],["brain"]], "complete":false},
+  {"answer":"Short--term.", "groups":[["short-term"]], "complete":false},
+  {"answer":"ATP.", "groups":[["ATP"]], "complete":false},
+  {"answer":"S1.2.", "groups":[["S1.2"]], "complete":false}
+]

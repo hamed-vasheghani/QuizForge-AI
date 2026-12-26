@@ -182,6 +182,16 @@ function levenshteinDistance(
   return previous[second.length]
 }
 
+// A short prefix change can reverse meaning. Require the rest of the
+// word to match exactly, and limit in-/de- swaps to increase/decrease.
+function hasOpposingPrefix(word: string, other: string) {
+  if (/^hypo[a-z]{5,}$/.test(word) && other === `hyper${word.slice(4)}`) return true
+  if (/^increas[a-z]+$/.test(word) && other === `de${word.slice(2)}`) return true
+  if (!/^[a-z]{5,}$/.test(other)) return false
+  if (word === `a${other}`) return !/^[aeiou]/.test(other)
+  return word.slice(2) === other && /^(?:in|un|de|im[bmp]|irr|ill|an[aeiou])/.test(word)
+}
+
 function tokenMatches(
   userToken: string,
   expectedToken: string,
@@ -196,6 +206,13 @@ function tokenMatches(
   )
 
   if (minimumLength < 6) {
+    return false
+  }
+
+  // Ignore one terminal period only for the opposition check.
+  const word = userToken.replace(/\.$/, '')
+  const reference = expectedToken.replace(/\.$/, '')
+  if (hasOpposingPrefix(word, reference) || hasOpposingPrefix(reference, word)) {
     return false
   }
 
@@ -469,6 +486,78 @@ function matchConciseFunctionList(
   return { matchedGroups: matched.size, ambiguous: false }
 }
 
+function isPlainConcept(value: string) {
+  return !/\b[A-Za-z]-[A-Za-z]\b/.test(value) && value.split(' ').every((word) =>
+    /^(?:[A-Z]-)?[A-Z]?[a-z]+(?:-[A-Z]?[a-z]+)*$/.test(word))
+}
+
+function matchesWholeConcept(phrase: string, alias: string) {
+  // Hyphens must be literal. Otherwise use the ordinary spelling and typo
+  // rules, with equal token counts so a substring cannot earn new credit.
+  if (phrase.includes('-') || alias.includes('-')) return phrase === alias
+  const actual = tokenize(phrase)
+  const expected = tokenize(alias)
+  return actual.length === expected.length && sequenceMatches(actual, expected)
+}
+
+function matchPeriodTerminatedConcepts(
+  answer: string,
+  groups: string[][],
+  correctAnswer: string,
+) {
+  const text = answer.trim()
+  if (!/[a-zA-Z]{3}\.$/.test(text) || NON_POSITIVE_FUNCTION_TEXT.test(text) ||
+      /\b(?:unless|rather|only|minus|exclude|excluding|excluded|versus|vs)\b/i.test(text)) return 0
+  const candidate = text.slice(0, -1).replace(/[ \t]+/g, ' ')
+  if (!candidate.split(', ').every(isPlainConcept)) return 0
+
+  // A plain spelling in the key can confirm a capitalized alias. Retain
+  // internal "and" and leave acronyms uppercase so they cannot confirm it.
+  const canonical = correctAnswer.trim().replace(/\.$/, '').replace(/[ \t]+/g, ' ')
+    .split(/, (?:and )?/i).map((item) => item.split(/ and /i)
+      .map((part) => isPlainConcept(part) ? part.toLowerCase() : part).join(' and '))
+  const aliases = new Map<number, { key: string; group: number; plain: boolean }[]>()
+  for (const [group, terms] of groups.entries()) {
+    for (const term of terms) {
+      const value = term.replace(/[ \t]+/g, ' ')
+      if (!/^[A-Za-z]+(?:[ -][A-Za-z]+)*$/.test(value)) continue
+      const key = value.toLowerCase()
+      const plain = isPlainConcept(value) ||
+        canonical.some((item) => ` and ${item} and `.includes(` and ${key} and `))
+      const width = key.split(' ').length
+      const entries = aliases.get(width) ?? []
+      entries.push({ key, group, plain })
+      aliases.set(width, entries)
+    }
+  }
+
+  // "and" may belong to a term. Try each alias width once per reachable
+  // boundary, retaining one distinct-group path or null for ambiguity.
+  const words = candidate.toLowerCase().replace(/, (?:and )?/g, ' , ').split(' ')
+  words.push(',')
+  const paths = new Map<number, Set<number> | null>([[0, new Set()]])
+  for (let start = 0; start < words.length; start++) {
+    const prior = paths.get(start)
+    if (prior === undefined) continue
+    for (const [width, terms] of aliases) {
+      const end = start + width
+      if (words[end] !== ',' && words[end] !== 'and') continue
+      const phrase = words.slice(start, end).join(' ')
+      if (phrase.includes(',')) continue
+      const matches = terms.filter(({ key }) => matchesWholeConcept(phrase, key))
+      if (!matches.length) continue
+      const group = matches[0].group
+      if (!prior || prior.has(group) || paths.has(end + 1) ||
+          matches.some((term) => term.group !== group) || !matches.some((term) => term.plain)) {
+        paths.set(end + 1, null)
+      } else {
+        paths.set(end + 1, new Set(prior).add(group))
+      }
+    }
+  }
+  return paths.get(words.length)?.size ?? 0
+}
+
 function gradeConceptAnswer(
   question: ShortAnswerQuestion,
   answer: string,
@@ -501,12 +590,16 @@ function gradeConceptAnswer(
   const functionList = grading.grading_version === 2
     ? matchConciseFunctionList(question, answer, groups)
     : null
-  const matchedGroups = functionList?.matchedGroups ?? groups.filter(
+  let matchedGroups = functionList?.matchedGroups ?? groups.filter(
     (group) =>
       group.some((alias) =>
         aliasMatches(answer, alias),
       ),
   ).length
+  if (functionList === null && matchedGroups < requiredGroups && grading.grading_version === 2) {
+    const completeMatches = matchPeriodTerminatedConcepts(answer, groups, question.correct_answer)
+    if (completeMatches >= requiredGroups) matchedGroups = completeMatches
+  }
 
   const unexpectedNegation = hasUnexpectedNegation(
       answer,

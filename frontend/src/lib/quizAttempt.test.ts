@@ -13,6 +13,8 @@ import {
 import {
   buildAiAnswerReviewKey,
 } from './answerFallback.ts'
+import { isHistoryQuestionCorrect } from './historyQuestionGrader.ts'
+import { buildCurrentDocumentSummary } from './quizHistoryAnalytics.ts'
 
 const gradingNone = {
   grading_version: 2,
@@ -103,6 +105,64 @@ const practice = {
   ],
 }
 const practiceAnswers = ['Lungs and heart', 'Support', 'Heart', 'Protection', 'Skeletal system']
+
+// The same generated concept question can be answered in a Mixed quiz,
+// practised on its own and rescored from saved history.
+const organs = practice.questions[0]
+const mixed = { ...quiz, questions: [multipleChoice, organs] }
+for (const answer of ['Heart and lungs', 'Heart and lungs.', '  Lungs, heart.  ']) {
+  assert.equal(calculateAttemptScore(mixed, [1, answer], {}), 2)
+  assert.equal(calculateAttemptScore(practice, [answer, ...practiceAnswers.slice(1)], {}), 4)
+  assert.deepEqual(getIncorrectQuestionIndexes(mixed, [1, answer], {}), [])
+  assert.deepEqual(buildAttemptReviewCases(mixed, [1, answer], [1]), [])
+  assert.equal(isHistoryQuestionCorrect(organs, answer), true)
+  const uppercaseAlias = {
+    ...organs,
+    grading: { ...organs.grading, answer_groups: [['heart'], ['LUNGS']] },
+  }
+  assert.equal(isAttemptQuestionCorrect(uppercaseAlias, answer, {}), true)
+  assert.equal(isHistoryQuestionCorrect(uppercaseAlias, answer), true)
+}
+for (const answer of [
+  'Heart.', 'Heart or lungs.', 'Heart but not lungs.', 'Heart without lungs.',
+  'Heart and heart and lungs.', 'Heart and lungs..',
+]) {
+  assert.equal(calculateAttemptScore(mixed, [1, answer], {}), 1)
+  assert.equal(calculateAttemptScore(practice, [answer, ...practiceAnswers.slice(1)], {}), 3)
+  assert.equal(isHistoryQuestionCorrect(organs, answer), false)
+}
+const [partialReview] = buildAttemptReviewCases(mixed, [1, 'Heart.'], [1])
+assert.equal(partialReview.student_answer, 'Heart.')
+
+// Saved totals are snapshots. Weak-area selection uses the individual answers.
+const saved = { quiz_data: mixed, selected_answers: { 0: 1, 1: 'Heart and lungs.' }, score: 1, percentage: 50 }
+assert.equal(buildCurrentDocumentSummary('notes.pdf', [saved]).weakness, null)
+assert.equal(saved.percentage, 50)
+const missed = { ...saved, selected_answers: { 0: 1, 1: 'Heart.' } }
+assert.deepEqual(buildCurrentDocumentSummary('notes.pdf', [missed]).weakness.avoidQuestions, [organs.question])
+
+const direction = practiceItem('What happened to the total?', ['increased'])
+for (const answer of ['decreased', 'decreased.']) {
+  assert.equal(calculateAttemptScore({ ...mixed, questions: [multipleChoice, direction] }, [1, answer], {}), 1)
+  assert.equal(calculateAttemptScore({ ...practice, questions: [direction] }, [answer], {}), 0)
+  assert.equal(isHistoryQuestionCorrect(direction, answer), false)
+}
+
+for (const [terms, response] of [
+  [['research and development', 'cost'], 'Research and development and cost.'],
+  [['T-cell'], 'T-cell.'],
+  [['memory'], 'memoru.'],
+]) {
+  const question = practiceItem('Name the concepts in the notes.', terms)
+  for (const answer of [response.slice(0, -1), response]) {
+    const attempt = { ...mixed, questions: [multipleChoice, question] }
+    assert.equal(calculateAttemptScore(attempt, [1, answer], {}), 2)
+    assert.equal(calculateAttemptScore({ ...practice, questions: [question] }, [answer], {}), 1)
+    assert.deepEqual(buildAttemptReviewCases(attempt, [1, answer], [1]), [])
+    assert.equal(isHistoryQuestionCorrect(question, answer), true)
+  }
+}
+
 assert.equal(calculateAttemptScore(practice, practiceAnswers, {}), 4)
 assert.deepEqual(getIncorrectQuestionIndexes(practice, practiceAnswers, {}), [1])
 assert.deepEqual(
