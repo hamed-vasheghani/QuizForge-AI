@@ -25,6 +25,23 @@ def body_key(node):
     return ast.dump(ast.Module(body=node.body, type_ignores=[]))
 
 
+def validator_targets(service):
+    """Resolve direct and qualified calls from module-level imports of the owner."""
+    modules = {"quiz_validation", "backend.quiz_validation"}
+    for node in service.body:
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                if item.name in modules:
+                    yield f"{item.asname or item.name}.{VALIDATOR}"
+        elif isinstance(node, ast.ImportFrom):
+            module = "." * node.level + (node.module or "")
+            for item in node.names:
+                if (module in modules or module == ".quiz_validation") and item.name == VALIDATOR:
+                    yield item.asname or item.name
+                elif module in {"backend", "."} and item.name == "quiz_validation":
+                    yield f"{item.asname or item.name}.{VALIDATOR}"
+
+
 def check_ownership(root):
     errors = []
     owner = ast.parse((root / OWNER).read_bytes())
@@ -46,13 +63,12 @@ def check_ownership(root):
         errors.append(f"{OWNER} must define {name}")
 
     service = ast.parse((root / SERVICE).read_bytes())
-    aliases = {item.asname or item.name for node in service.body
-               if isinstance(node, ast.ImportFrom) and node.module == "quiz_validation"
-               for item in node.names if item.name == VALIDATOR}
+    targets = set(validator_targets(service))
     generators = [node for node in service.body if isinstance(node, FUNCTIONS)
                   and node.name == "generate_quiz_from_pages"]
     if len(generators) != 1 or not any(
-        isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in aliases
+        isinstance(call, ast.Call) and isinstance(call.func, (ast.Name, ast.Attribute))
+        and ast.unparse(call.func) in targets
         for call in ast.walk(generators[0])
     ):
         errors.append(f"{SERVICE} must call the shared {VALIDATOR} in generate_quiz_from_pages")

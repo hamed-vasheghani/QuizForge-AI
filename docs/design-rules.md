@@ -20,15 +20,16 @@ CI checks the PR diff from the merge base, including deletions and renames. Docs
 
 ## Verification
 
-Run these from the repository root with Python 3.11 or newer.
+Run these from the repository root with Python 3.11 or newer and Node 22.18 or newer.
 
 ```sh
 python3 -B scripts/ci/check_design_rules.py
 python3 -B -m unittest -v scripts.ci.test_design_rules scripts.ci.test_quiz_consistency
+node --experimental-strip-types --test scripts/ci/quiz_consistency.test.mjs
 ```
 
 To check the committed evidence locally, set `BASE_SHA` and `HEAD_SHA` to the full PR commit IDs and `GITHUB_EVENT_NAME=pull_request` for the first command.
 
-The CI changes job feeds the Required PR gate. It checks that quiz validation, concept matching and answer normalization have one backend owner, catches same-name definitions and copied function bodies, and checks that generation calls the shared validator. Offline tests exercise actual Mixed and standalone short-answer validation, including incomplete answers and invalid source pages.
+The CI changes job feeds the Required PR gate. It checks that quiz validation, concept matching and answer normalization have one backend owner, catches same-name definitions and copied function bodies, and checks that generation calls the shared validator. Offline tests exercise actual Mixed and standalone short-answer validation, including incomplete answers and invalid source pages. The client grader runs the same complete and incomplete concept cases from `scripts/ci/quiz_consistency.json`. Grading can still allow learner-specific typos that would be inappropriate in a generated answer key.
 
 Reviewers must still verify that the impact list is complete, the owners are relevant and the cited tests actually cover the changed paths. Reject unrelated evidence, reworded copies of a rule or untested behaviour differences. Extend the executable checks when a new shared rule needs protection. Keep these instructions and checks aligned on `main` and `application/production`.

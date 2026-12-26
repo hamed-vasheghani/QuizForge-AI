@@ -53,19 +53,33 @@ class DesignRulesTests(unittest.TestCase):
                 "def _matched_concept_groups(): return 1\n"
                 "def normalize_answer_text(value): return value.strip()\n"
             )
-            (root / SERVICE).write_text(
-                "from quiz_validation import get_quiz_validation_errors as validate\n"
-                "async def generate_quiz_from_pages(): return validate()\n"
-            )
-            self.assertEqual(check_ownership(root), [])
+            def service_errors(import_line, call):
+                (root / SERVICE).write_text(
+                    f"{import_line}\nasync def generate_quiz_from_pages(): return {call}\n"
+                )
+                return check_ownership(root)
+
+            for statement, call in (
+                ("from quiz_validation import get_quiz_validation_errors as validate", "validate()"),
+                ("import quiz_validation", "quiz_validation.get_quiz_validation_errors()"),
+                ("import quiz_validation as qv", "qv.get_quiz_validation_errors()"),
+                ("import backend.quiz_validation", "backend.quiz_validation.get_quiz_validation_errors()"),
+                ("from backend import quiz_validation as qv", "qv.get_quiz_validation_errors()"),
+            ):
+                with self.subTest(statement=statement):
+                    self.assertEqual(service_errors(statement, call), [])
+
             copy = root / "backend/practice.py"
             for code in ("def normalize_answer_text(value): return value",
                          "def private_copy(value): return value.strip()"):
                 copy.write_text(code)
-                self.assertIn("duplicates", check_ownership(root)[0])
+                self.assertIn("duplicates", "\n".join(check_ownership(root)), code)
             copy.unlink()
-            (root / SERVICE).write_text(
-                "from quiz_validation import get_quiz_validation_errors\n"
-                "def generate_quiz_from_pages(): return None\n"
-            )
-            self.assertIn("must call", check_ownership(root)[0])
+            for statement, call in (
+                ("from quiz_validation import get_quiz_validation_errors", "None"),
+                ("import quiz_validation", "other.get_quiz_validation_errors()"),
+                ("import other as quiz_validation", "quiz_validation.get_quiz_validation_errors()"),
+                ("", "quiz_validation.get_quiz_validation_errors()"),
+            ):
+                with self.subTest(statement=statement):
+                    self.assertIn("must call", "\n".join(service_errors(statement, call)))

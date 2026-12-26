@@ -250,9 +250,17 @@ test('design checks run unconditionally inside the required changes job', () => 
   const workflow = fs.readFileSync(workflowPath, 'utf8')
   const changes = workflow.split('  changes:\n')[1].split('  backend-tests:\n')[0]
   assert.doesNotMatch(changes, /^\s+(?:if|continue-on-error):/m)
-  assert.match(changes, /^          python3 -B scripts\/ci\/check_design_rules\.py$/m)
-  assert.match(changes, /^          python3 -B -m unittest -v scripts\.ci\.test_design_rules scripts\.ci\.test_quiz_consistency$/m)
-  assert.ok(workflow.includes('CHANGES_RESULT: ${{ needs.changes.result }}'))
+  assert.deepEqual(changes.trimEnd().split('        run: |\n').at(-1).split('\n'), [
+    '          python3 -B scripts/ci/check_design_rules.py',
+    '          python3 -B -m unittest -v scripts.ci.test_design_rules scripts.ci.test_quiz_consistency',
+  ])
+  const gate = workflow.split('  required-pr-gate:\n')[1].split(/^  [\w-]+:$/m)[0]
+  assert.match(gate, /^      - changes$/m)
+  assert.deepEqual(gate.split('\n').filter(line => line.includes('CHANGES_RESULT:')), [
+    '          CHANGES_RESULT: ${{ needs.changes.result }}',
+  ])
+  const policy = workflow.split('  workflow-policy-tests:\n')[1].split(/^  [\w-]+:$/m)[0]
+  assert.ok(policy.split('\n').includes('        run: node --experimental-strip-types --test scripts/ci/quiz_consistency.test.mjs'))
 })
 
 test('regression model rejects the prior main-only retarget procedure', () => {
