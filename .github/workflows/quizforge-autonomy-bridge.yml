@@ -28,6 +28,7 @@ jobs:
     name: Retry failed PR automation once
     if: >-
       github.event_name == 'workflow_run' &&
+      github.run_attempt == 1 &&
       github.event.workflow_run.run_attempt == 1 &&
       (github.event.workflow_run.conclusion == 'failure' ||
        github.event.workflow_run.conclusion == 'timed_out')
@@ -37,7 +38,44 @@ jobs:
       issues: write
       pull-requests: read
     steps:
-      - name: Validate PR scope and retry failed jobs
+      - &check-current-failure
+        name: Match the failed attempt to the live PR
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$PR_NUMBER" ]]; then
+            echo "No associated PR. Skipping."
+            exit 0
+          fi
+
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq \
+            '{state, number, head: {sha: .head.sha, repo: {id: .head.repo.id}}, base: {ref: .base.ref, sha: .base.sha, repo: {id: .base.repo.id}}}')"
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq \
+            '{id, event, head_sha, run_attempt, status, conclusion, pull_requests}')"
+          current="$(jq -r --argjson pr "$pr" --argjson run "$run" '
+            .workflow_run as $event | $event.pull_requests[0] as $link |
+            ($event.pull_requests | length) == 1 and $event.event == "pull_request" and
+            $pr.state == "open" and $pr.number == $link.number and
+            $pr.head.repo.id == .repository.id and $pr.base.repo.id == .repository.id and
+            ($pr.base.ref == "main" or $pr.base.ref == "application/production") and
+            $pr.base.ref == $link.base.ref and $pr.base.sha == $link.base.sha and
+            $pr.head.sha == $link.head.sha and $pr.head.sha == $event.head_sha and
+            $run.id == $event.id and $run.event == $event.event and
+            $run.head_sha == $event.head_sha and $run.run_attempt == $event.run_attempt and
+            $run.status == "completed" and $run.conclusion == $event.conclusion and
+            ($run.pull_requests | length) == 1 and $run.pull_requests[0].number == $pr.number
+          ' "$GITHUB_EVENT_PATH")"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          if [[ "$current" != true ]]; then
+            echo "Stale or ambiguous run $RUN_ID for PR #$PR_NUMBER. Skipping."
+          fi
+      - name: Retry failed jobs only
+        if: steps.scope.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -46,26 +84,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          if [[ -z "${PR_NUMBER:-}" ]]; then
-            echo "Workflow run is not associated with a pull request; skipping."
-            exit 0
-          fi
-
-          base_ref="$(gh pr view "${PR_NUMBER}" --repo "${REPOSITORY}" --json baseRefName --jq '.baseRefName')"
-          if [[ "${base_ref}" != "main" && "${base_ref}" != "application/production" ]]; then
-            echo "PR #${PR_NUMBER} targets ${base_ref}; outside the autonomy bridge scope."
-            exit 0
-          fi
-
-          echo "Retrying failed jobs once for run ${RUN_ID} on PR #${PR_NUMBER}."
-          if ! gh run rerun "${RUN_ID}" --repo "${REPOSITORY}" --failed; then
-            echo "Failed-job retry was unavailable; retrying the full workflow once."
-            gh run rerun "${RUN_ID}" --repo "${REPOSITORY}"
+          if ! gh api --method POST "repos/$REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"; then
+            echo "::warning::Retry outcome uncertain for run $RUN_ID. Checking GitHub without resubmitting."
+            gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq '{run_attempt,status,conclusion}'
+            exit 1
           fi
 
           gh pr comment "${PR_NUMBER}" --repo "${REPOSITORY}" \
-            --body "QuizForge autonomy bridge: this failed/timed-out workflow was retried once automatically. If it fails again, its blocker will be recorded while the Coordinator selects another independent actionable task."
+            --body "QuizForge autonomy bridge requested one retry of the failed jobs in run $RUN_ID. If it fails again, its blocker will be recorded while the Coordinator selects another independent actionable task."
 
   queue-merged-pr:
     name: Queue merged PR continuation
@@ -108,15 +134,19 @@ jobs:
     name: Queue repeated workflow failure
     if: >-
       github.event_name == 'workflow_run' &&
+      github.run_attempt == 1 &&
       github.event.workflow_run.run_attempt > 1 &&
       (github.event.workflow_run.conclusion == 'failure' ||
        github.event.workflow_run.conclusion == 'timed_out')
     runs-on: ubuntu-latest
     permissions:
       issues: write
+      actions: read
       pull-requests: read
     steps:
+      - *check-current-failure
       - name: Record persistent failure for investigation
+        if: steps.scope.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -127,17 +157,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          if [[ -z "${PR_NUMBER:-}" ]]; then
-            echo "Repeated failure is not associated with a pull request; skipping queue update."
-            exit 0
-          fi
-
-          base_ref="$(gh pr view "${PR_NUMBER}" --repo "${REPOSITORY}" --json baseRefName --jq '.baseRefName')"
-          if [[ "${base_ref}" != "main" && "${base_ref}" != "application/production" ]]; then
-            echo "PR #${PR_NUMBER} targets ${base_ref}; outside the autonomy bridge scope."
-            exit 0
-          fi
 
           issue_number="$(
             gh issue list --repo "${REPOSITORY}" --state open               --search '"QuizForge autonomous continuation queue" in:title'               --json number,title               --jq '[.[] | select(.title == "QuizForge autonomous continuation queue")][0].number // empty'
@@ -152,6 +171,6 @@ jobs:
             issue_number="${issue_url##*/}"
           fi
 
-          body="$(printf 'BLOCKED TASK: `%s` failed again after the automatic retry on PR #%s.\nRun: %s\nRun ID: `%s`\n\nPreserve the task and its evidence as blocked. Immediately select the highest-value independent actionable backlog task. Revisit this blocker only when distinct new evidence is available.' "${WORKFLOW_NAME}" "${PR_NUMBER}" "${RUN_URL}" "${RUN_ID}")"
+          body="$(printf 'BLOCKED TASK: `%s` failed again on a later attempt on PR #%s.\nRun: %s\nRun ID: `%s`\n\nPreserve the task and its evidence as blocked. Immediately select the highest-value independent actionable backlog task. Revisit this blocker only when distinct new evidence is available.' "${WORKFLOW_NAME}" "${PR_NUMBER}" "${RUN_URL}" "${RUN_ID}")"
           gh issue comment "${issue_number}" --repo "${REPOSITORY}" --body "${body}"
 

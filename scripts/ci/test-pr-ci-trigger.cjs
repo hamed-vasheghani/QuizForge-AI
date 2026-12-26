@@ -182,6 +182,66 @@ function bashExecutable() {
     : 'bash'
 }
 
+test('bridge checks the live PR and attempt before retry or escalation, without replaying uncertain writes', t => {
+  const source = fs.readFileSync(path.join(repositoryRoot, '.github/workflows/quizforge-autonomy-bridge.yml'), 'utf8')
+    .replace(/\r\n/g, '\n')
+  const retry = source.split('  retry-once:\n')[1].split('  queue-merged-pr:\n')[0]
+  const queue = source.split('  queue-repeat-failure:\n')[1]
+  for (const job of [retry, queue]) {
+    assert.match(job, /github\.run_attempt == 1 &&/)
+    assert.match(job, /if: steps\.scope\.outputs\.current == 'true'/)
+    assert.doesNotMatch(job, /checkout@|gh run rerun/)
+  }
+  assert.match(retry, /github\.event\.workflow_run\.run_attempt == 1 &&/)
+  assert.match(retry, /- &check-current-failure/)
+  assert.match(queue, /- \*check-current-failure/)
+  const [scope, submit] = [...retry.matchAll(/^        run: \|\n((?:(?:          .*|)\n)+)/gm)]
+    .map(match => match[1].replace(/^          /gm, ''))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const pr = { number: 17, state: 'open', head: { sha: 'a'.repeat(40), repo: { id: 9 } },
+    base: { ref: 'main', sha: 'b'.repeat(40), repo: { id: 9 } } }
+  const run = { id: 42, event: 'pull_request', head_sha: pr.head.sha, status: 'completed',
+    conclusion: 'failure', run_attempt: 1, pull_requests: [pr] }
+  fs.writeFileSync(path.join(dir, 'event'), JSON.stringify({ repository: { id: 9 }, workflow_run: run }))
+  function execute(script, livePr = pr, liveRun = run, post = 0) {
+    const mock = `
+      gh() {
+        echo "$1 $2 $3 $4" >> calls
+        case "$1 $2" in
+          'api repos/org/app/pulls/17') jq "$4" <<< "$PR" ;;
+          'api repos/org/app/actions/runs/42') jq "$4" <<< "$RUN" ;;
+          'api --method') return "$POST" ;;
+          'pr comment') return 0 ;;
+          *) return 2 ;;
+        esac
+      }
+    `
+    fs.writeFileSync(path.join(dir, 'calls'), '')
+    fs.writeFileSync(path.join(dir, 'outputs'), '')
+    const result = spawnSync(bashExecutable(), ['-c', mock + script], { cwd: dir, encoding: 'utf8',
+      env: { PATH: process.env.PATH, GITHUB_EVENT_PATH: 'event', GITHUB_OUTPUT: 'outputs',
+        GITHUB_REPOSITORY: 'org/app', REPOSITORY: 'org/app', PR_NUMBER: '17', RUN_ID: '42',
+        PR: JSON.stringify(livePr), RUN: JSON.stringify(liveRun), POST: String(post) } })
+    assert.equal(result.status, post, result.stderr)
+    return { calls: fs.readFileSync(path.join(dir, 'calls'), 'utf8').trim().split('\n'), output: fs.readFileSync(path.join(dir, 'outputs'), 'utf8') }
+  }
+  assert.match(execute(scope).output, /current=true/)
+  for (const patch of [{ state: 'closed' }, { head: { ...pr.head, sha: 'c'.repeat(40) } },
+    { base: { ...pr.base, sha: 'd'.repeat(40) } }, { base: { ...pr.base, ref: 'application/production' } },
+    { head: { ...pr.head, repo: { id: 10 } } }]) {
+    assert.match(execute(scope, { ...pr, ...patch }).output, /current=false/)
+  }
+  for (const patch of [{ run_attempt: 2 }, { status: 'queued' }, { conclusion: 'success' },
+    { pull_requests: [] }, { pull_requests: [pr, pr] }]) {
+    assert.match(execute(scope, pr, { ...run, ...patch }).output, /current=false/)
+  }
+  const post = 'api --method POST repos/org/app/actions/runs/42/rerun-failed-jobs'
+  assert.deepEqual(execute(submit).calls, [post, 'pr comment 17 --repo'])
+  const uncertain = execute(submit, pr, { ...run, run_attempt: 2 }, 1)
+  assert.deepEqual(uncertain.calls, [post, 'api repos/org/app/actions/runs/42 --jq {run_attempt,status,conclusion}'])
+})
+
 function runClassifier(cwd, overrides = {}, classifierContents) {
   const outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'quizforge-ci-classifier-'))
   const changedFiles = path.join(outputDirectory, 'changed-files.txt')
@@ -343,6 +403,8 @@ test('integration coordinator source and tests trigger autonomy verification', (
   assert.ok(pullRequestStart > pushStart, 'push filters must precede pull_request filters')
   const pushBlock = workflow.slice(pushStart, pullRequestStart)
   const coordinatorPaths = [
+    'scripts/autonomy/work-checks.cjs',
+    'scripts/autonomy/test/work-checks.test.cjs',
     'scripts/autonomy/integration-coordinator.cjs',
     'scripts/autonomy/test/integration-coordinator.test.cjs',
     'scripts/autonomy/trusted-integration-verifier.cjs',
@@ -383,6 +445,7 @@ test('integration coordinator source and tests trigger autonomy verification', (
   const autonomyJobStart = workflow.indexOf('  autonomy-tests:')
   const requiredGateStart = workflow.indexOf('  required-pr-gate:', autonomyJobStart)
   const autonomyJob = workflow.slice(autonomyJobStart, requiredGateStart)
+  assert.match(autonomyJob, /node --test .*scripts\/autonomy\/test\/work-checks\.test\.cjs/)
   assert.match(autonomyJob, /node --test scripts\/autonomy\/test\/optimization-orchestrator\.test\.cjs scripts\/autonomy\/test\/automatic-merge-policy\.test\.cjs scripts\/autonomy\/test\/integration-coordinator\.test\.cjs scripts\/autonomy\/test\/trusted-integration-verifier\.test\.cjs scripts\/autonomy\/test\/github-native-preflight\.test\.cjs scripts\/autonomy\/test\/github-pr-risk-review\.test\.cjs scripts\/autonomy\/test\/batch-task-queue\.test\.cjs scripts\/autonomy\/test\/checkpoint-history\.test\.cjs/,
     'autonomy CI must execute policy, coordinator, and verifier regression suites when classified relevant')
 })
