@@ -141,6 +141,13 @@ assert.equal(saved.percentage, 50)
 const missed = { ...saved, selected_answers: { 0: 1, 1: 'Heart.' } }
 assert.deepEqual(buildCurrentDocumentSummary('notes.pdf', [missed]).weakness.avoidQuestions, [organs.question])
 
+const direction = practiceItem('What happened to the total?', ['increased'])
+for (const answer of ['decreased', 'decreased.']) {
+  assert.equal(calculateAttemptScore({ ...mixed, questions: [multipleChoice, direction] }, [1, answer], {}), 1)
+  assert.equal(calculateAttemptScore({ ...practice, questions: [direction] }, [answer], {}), 0)
+  assert.equal(isHistoryQuestionCorrect(direction, answer), false)
+}
+
 for (const [terms, response] of [
   [['research and development', 'cost'], 'Research and development and cost.'],
   [['T-cell'], 'T-cell.'],

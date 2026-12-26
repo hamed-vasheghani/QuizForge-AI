@@ -182,6 +182,14 @@ function levenshteinDistance(
   return previous[second.length]
 }
 
+// A two-edit prefix change can reverse meaning. Require the rest of the
+// word to match exactly, and limit in-/de- swaps to increase/decrease.
+function hasOpposingPrefix(word: string, other: string) {
+  if (/^hypo[a-z]{5,}\.?$/.test(word) && other === `hyper${word.slice(4)}`) return true
+  if (/^increas[a-z]+\.?$/.test(word) && other === `de${word.slice(2)}`) return true
+  return /^(?:in|un|de)[a-z]{5,}\.?$/.test(word) && other === word.slice(2)
+}
+
 function tokenMatches(
   userToken: string,
   expectedToken: string,
@@ -195,7 +203,9 @@ function tokenMatches(
     expectedToken.length,
   )
 
-  if (minimumLength < 6) {
+  if (minimumLength < 6 ||
+      hasOpposingPrefix(userToken, expectedToken) ||
+      hasOpposingPrefix(expectedToken, userToken)) {
     return false
   }
 

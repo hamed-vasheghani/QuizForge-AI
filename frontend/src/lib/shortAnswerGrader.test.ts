@@ -179,6 +179,7 @@ for (const [alias, answer, expected] of [
   ['heart and lungs', 'Heart and lungs.', true],
   ['brain', 'Braim.', false],
   ['memory', 'memoru.', true],
+  ['knowledge', 'kzowledxe.', true],
   ['memory', 'memorxx.', false],
   ['memory', 'no memoru.', false],
   ['memory', 'extra memoru.', false],
@@ -203,6 +204,29 @@ for (const duplicate of ['lungs', 'LUNGS']) {
     ...ambiguousOrgan,
     grading: { ...ambiguousOrgan.grading!, answer_groups: [['lungs'], [duplicate]] },
   }, 'Lungs.').correct, false)
+}
+
+// A sentence-ending period must not expose the whole two-edit allowance
+// to words whose prefixes reverse the meaning of the same root.
+for (const [first, second] of [
+  ['increased', 'decreased'],
+  ['hypertension', 'hypotension'],
+  ['effective', 'ineffective'],
+  ['activation', 'inactivation'],
+  ['activated', 'deactivated'],
+  ['regulated', 'unregulated'],
+]) {
+  for (const [expected, opposite] of [[first, second], [second, first]]) {
+    const item = singleConceptQuestion(expected)
+    for (const suffix of ['', '.']) {
+      assertEqual(gradeShortAnswer(item, expected + suffix).correct, true)
+      assertEqual(gradeShortAnswer(item, opposite + suffix).correct, false)
+      assertEqual(gradeShortAnswer({
+        ...item,
+        grading: { ...item.grading!, answer_groups: [[expected, opposite]] },
+      }, opposite + suffix).correct, true)
+    }
+  }
 }
 
 const acronym = singleConceptQuestion('Adenosine triphosphate')
