@@ -1,0 +1,6 @@
+{
+  "question": "Name both organs.",
+  "answer_groups": [["heart"], ["lungs"]],
+  "complete": ["Heart and lungs", "LUNGS, HEART"],
+  "incomplete": ["Heart", "Lungs"]
+}
