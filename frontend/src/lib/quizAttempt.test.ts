@@ -115,6 +115,12 @@ for (const answer of ['Heart and lungs', 'Heart and lungs.', '  Lungs, heart.  '
   assert.deepEqual(getIncorrectQuestionIndexes(mixed, [1, answer], {}), [])
   assert.deepEqual(buildAttemptReviewCases(mixed, [1, answer], [1]), [])
   assert.equal(isHistoryQuestionCorrect(organs, answer), true)
+  const uppercaseAlias = {
+    ...organs,
+    grading: { ...organs.grading, answer_groups: [['heart'], ['LUNGS']] },
+  }
+  assert.equal(isAttemptQuestionCorrect(uppercaseAlias, answer, {}), true)
+  assert.equal(isHistoryQuestionCorrect(uppercaseAlias, answer), true)
 }
 for (const answer of [
   'Heart.', 'Heart or lungs.', 'Heart but not lungs.', 'Heart without lungs.',

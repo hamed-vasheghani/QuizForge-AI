@@ -478,21 +478,36 @@ function matchDistinctConcepts(
 
 // A sentence-ending period may hide the last concept. Only award additional
 // credit for a complete literal answer, never for a new fuzzy substring match.
-function matchPeriodTerminatedConcepts(answer: string, groups: string[][], required: number) {
+function matchPeriodTerminatedConcepts(
+  answer: string,
+  groups: string[][],
+  required: number,
+  correctAnswer: string,
+) {
   const text = answer.trim()
   if (!/^[A-Z]?[a-z]+(?:,?[ \t]+[A-Z]?[a-z]+)*\.$/.test(text) ||
       !/[a-zA-Z]{3}\.$/.test(text) || NON_POSITIVE_FUNCTION_TEXT.test(text) ||
       /\b(?:unless|rather|only|minus|exclude|excluding|excluded|versus|vs)\b/i.test(text)) return 0
 
-  const candidate = text.slice(0, -1).toLowerCase().replace(/[ \t]+/g, ' ')
-  const literal = (phrase: string, alias: string) =>
-    /^[A-Z]?[a-z]+(?:[ \t]+[A-Z]?[a-z]+)*$/.test(alias) &&
-    phrase === alias.toLowerCase().replace(/[ \t]+/g, ' ')
-  if (required === 1 && matchDistinctConcepts([candidate], groups, literal).matchedGroups === 1) {
-    return 1
+  const fold = (value: string) => value.toLowerCase().replace(/[ \t]+/g, ' ')
+  const separator = /, (?:and )?| and /i
+  const canonical = correctAnswer.trim().replace(/\.$/, '').replace(/[ \t]+/g, ' ')
+  const plain = new Set([...groups.flat(), canonical, ...canonical.split(separator)]
+    .filter((value) => /^[A-Z]?[a-z]+(?:[ \t]+[A-Z]?[a-z]+)*$/.test(value))
+    .map(fold))
+
+  function countMatches(phrases: string[]) {
+    // Check every alias for ambiguity before requiring a plain spelling.
+    const { matchedGroups } = matchDistinctConcepts(
+      phrases, groups, (phrase, alias) => phrase === fold(alias),
+    )
+    return matchedGroups && phrases.every((phrase) => plain.has(phrase)) ? matchedGroups : 0
   }
-  const parts = candidate.split(/, (?:and )?| and /)
-  return matchDistinctConcepts(parts, groups, literal).matchedGroups
+
+  const candidate = fold(text.slice(0, -1))
+  const parts = candidate.split(separator)
+  if (required === 1 && parts.length > 1 && countMatches([candidate]) === 1) return 1
+  return countMatches(parts)
 }
 
 function gradeConceptAnswer(
@@ -534,7 +549,9 @@ function gradeConceptAnswer(
       ),
   ).length
   if (functionList === null && matchedGroups < requiredGroups && grading.grading_version === 2) {
-    const literalMatches = matchPeriodTerminatedConcepts(answer, groups, requiredGroups)
+    const literalMatches = matchPeriodTerminatedConcepts(
+      answer, groups, requiredGroups, question.correct_answer,
+    )
     if (literalMatches >= requiredGroups) matchedGroups = literalMatches
   }
 

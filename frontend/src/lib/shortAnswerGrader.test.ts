@@ -190,10 +190,18 @@ for (const [alias, answer, expected] of [
 }
 
 const ambiguousOrgan = singleConceptQuestion('lungs')
+for (const duplicate of ['lungs', 'LUNGS']) {
+  assertEqual(gradeShortAnswer({
+    ...ambiguousOrgan,
+    grading: { ...ambiguousOrgan.grading!, answer_groups: [['lungs'], [duplicate]] },
+  }, 'Lungs.').correct, false)
+}
+
+const acronym = singleConceptQuestion('Adenosine triphosphate')
 assertEqual(gradeShortAnswer({
-  ...ambiguousOrgan,
-  grading: { ...ambiguousOrgan.grading!, answer_groups: [['lungs'], ['lungs']] },
-}, 'Lungs.').correct, false)
+  ...acronym,
+  grading: { ...acronym.grading!, answer_groups: [['Adenosine triphosphate', 'ATP']] },
+}, 'atp.').correct, false)
 
 assertEqual(
   gradeShortAnswer(
