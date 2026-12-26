@@ -246,6 +246,15 @@ test('CI runs a PR-associated gate for stacked PR opened, synchronize, and reope
   assert.match(workflow, /required-pr-gate:/)
 })
 
+test('design checks run unconditionally inside the required changes job', () => {
+  const workflow = fs.readFileSync(workflowPath, 'utf8')
+  const changes = workflow.split('  changes:\n')[1].split('  backend-tests:\n')[0]
+  assert.doesNotMatch(changes, /^\s+(?:if|continue-on-error):/m)
+  assert.match(changes, /^          python3 -B scripts\/ci\/check_design_rules\.py$/m)
+  assert.match(changes, /^          python3 -B -m unittest -v scripts\.ci\.test_design_rules scripts\.ci\.test_quiz_consistency$/m)
+  assert.ok(workflow.includes('CHANGES_RESULT: ${{ needs.changes.result }}'))
+})
+
 test('regression model rejects the prior main-only retarget procedure', () => {
   const priorMainOnlyWorkflow = `on:\n  pull_request:\n    branches:\n      - main\n`
   assert.equal(allowsPullRequestActivity(priorMainOnlyWorkflow, 'codex/stacked-parent', 'opened'), false)

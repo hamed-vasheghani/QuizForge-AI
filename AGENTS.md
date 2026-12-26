@@ -34,6 +34,14 @@ The main agent is the Coordinator. Coordinate the work, keep the user informed, 
 - Keep run authorization, resource/task limits, attempted/completed/rejected/blocked tasks, PRs, exact heads and merge SHAs, tests/reviews/CI, benchmark results, resource use, revocations, and stops in the version-controlled checkpoint/report. After the run, provide one consolidated report; do not require the user to follow routine intermediate steps.
 - See `docs/autonomy/supervised-merge.md` for the start, monitor, stop/revoke, evidence, and reporting procedure. Do not start a real optimization pilot for this feature until PR #691 and its required dependencies are integrated and validated.
 
+## Required design rules
+
+1. **Single source of truth.** Give each shared business rule one implementation wherever practical. Reuse it from all callers. Document necessary platform differences and their shared contract.
+2. **Cross-feature impact analysis.** Before fixing a bug, trace the rule across features, modes and platforms. Record affected callers and explain exclusions.
+3. **Behavioural consistency tests.** Exercise equivalent valid and invalid inputs through every applicable path. Assert expected outcomes and test intentional differences explicitly.
+
+Follow [the design checks](docs/design-rules.md) for commit evidence and commands. The developer records the analysis and tests. Independent review must reject unjustified duplication or missing coverage. QA verifies the affected paths independently.
+
 ## Quality and safety
 
 - Preserve all existing code-quality checks, security requirements, and source-grounding validators. Never remove, weaken, skip, or route around them to get a passing result.
