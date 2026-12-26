@@ -1,9 +1,14 @@
 """Exercise the same generated short answer alone and inside a mixed quiz."""
 
+import json
+from pathlib import Path
 import unittest
 from types import SimpleNamespace
 
 from backend.quiz_validation import get_quiz_validation_errors
+
+
+CASES = json.loads(Path(__file__).with_name("quiz_consistency.json").read_text(encoding="utf-8"))
 
 
 def question(kind, prompt, answer, choices=(), groups=()):
@@ -33,8 +38,8 @@ class QuizConsistencyTests(unittest.TestCase):
         for mode in ("short_answer", "mixed"):
             with self.subTest(mode=mode):
                 target = question(
-                    "short_answer", "Name both organs.", answers[0],
-                    groups=[["heart"], ["lungs"]],
+                    "short_answer", CASES["question"], answers[0],
+                    groups=CASES["answer_groups"],
                 )
                 target.accepted_answers = list(answers)
                 target.source_pages = [page]
@@ -55,18 +60,22 @@ class QuizConsistencyTests(unittest.TestCase):
                 self.assertEqual(errors, [f"Question 1 {reason}" for reason in expected])
 
     def test_complete_concepts_in_either_order(self):
-        self.check_modes(["Heart and lungs", "LUNGS, HEART"], [])
+        self.assertGreaterEqual(len(CASES["complete"]), 2)
+        self.check_modes(CASES["complete"], [])
 
     def test_incomplete_correct_answer(self):
-        self.check_modes(["Heart"], [
-            "correct_answer does not satisfy its concept rubric.",
-            "contains a partially correct accepted answer.",
-        ])
+        self.assertGreaterEqual(len(CASES["incomplete"]), 2)
+        for answer in CASES["incomplete"]:
+            with self.subTest(answer=answer):
+                self.check_modes([answer], [
+                    "correct_answer does not satisfy its concept rubric.",
+                    "contains a partially correct accepted answer.",
+                ])
 
     def test_incomplete_alternative(self):
-        self.check_modes(["Heart and lungs", "Lungs"], [
+        self.check_modes([CASES["complete"][0], CASES["incomplete"][-1]], [
             "contains a partially correct accepted answer.",
         ])
 
     def test_invalid_source_page(self):
-        self.check_modes(["Heart and lungs"], ["has invalid source pages."], page=2)
+        self.check_modes([CASES["complete"][0]], ["has invalid source pages."], page=2)
