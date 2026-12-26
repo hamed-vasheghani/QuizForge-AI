@@ -35,7 +35,7 @@ const TRUSTED_WORKFLOW_BLOBS = Object.freeze({
   '.github/workflows/aws-production-inventory.yml':'e5572c4b94566e4c783c46cadf6e17f12180c488',
   '.github/workflows/aws-staging-ai-budget.yml':'9c78fff515dac04a49a020121465952ff70aefa6',
   '.github/workflows/backend-ecr.yml':'9773184f818d0fd313b9955723b02e1de8c2fb28',
-  '.github/workflows/ci.yml':'f4763b759e877855272f6ade68db8f6b1d53e24e',
+  '.github/workflows/ci.yml':'1fddf52138accf087cda523af7227343c2ab9a74',
   '.github/workflows/cognito-sms-activation.yml':'6fb9744da4096ffa60052c356198d433c25eaaec',
   '.github/workflows/desktop-auth-readiness.yml':'36f487901e7c0fe2d6d7da6839c157eae0839746',
   '.github/workflows/desktop-native-client-registration.yml':'6f6527d6763b311474af718d1a178d52a4537050',

@@ -36,6 +36,9 @@ on:
       - ".github/workflows/quizforge-autonomy-bridge.yml"
       - ".python-version"
       - ".github/workflows/ci.yml"
+      - "scripts/ci/*design_rules.py"
+      - "scripts/ci/test_quiz_consistency.py"
+      - "scripts/ci/quiz_consistency.*"
       - "scripts/ci/test-pr-ci-trigger.cjs"
       - "scripts/ci/classify-changed-files.sh"
       - "scripts/ci/validate-merge-group-commits.sh"
@@ -87,6 +90,14 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/ci/classify-changed-files.sh
+
+      - name: Verify shared rules, feature impact and quiz consistency
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -B scripts/ci/check_design_rules.py
+          python3 -B -m unittest -v scripts.ci.test_design_rules scripts.ci.test_quiz_consistency
 
   backend-tests:
     name: Backend tests
@@ -291,6 +302,9 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: "22"
+
+      - name: Check client grading against the shared quiz cases
+        run: node --experimental-strip-types --test scripts/ci/quiz_consistency.test.mjs
 
       - name: Verify stacked PR trigger and agent evidence requirements
         run: node --test scripts/ci/test-pr-ci-trigger.cjs
