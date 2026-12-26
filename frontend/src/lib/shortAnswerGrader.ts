@@ -404,7 +404,7 @@ function boundedFunctionLabel(value: string) {
   return phrase === null ? undefined : FUNCTION_LABELS.get(phrase)
 }
 
-type ConceptListMatch = { matchedGroups: number; ambiguous: boolean }
+type FunctionListMatch = { matchedGroups: number; ambiguous: boolean }
 
 function matchesFunctionItem(phrase: string, alias: string) {
   const expected = plainFunctionPhrase(alias)
@@ -424,7 +424,7 @@ function matchConciseFunctionList(
   question: ShortAnswerQuestion,
   answer: string,
   groups: string[][],
-): ConceptListMatch | null {
+): FunctionListMatch | null {
   if (!asksForFunctionLabel(question.question) ||
       !groups.some((group) => group.some((alias) => boundedFunctionLabel(alias) !== undefined)) ||
       [question.correct_answer, ...groups.flat()].some((alias) => NON_POSITIVE_FUNCTION_TEXT.test(alias))) {
@@ -453,19 +453,12 @@ function matchConciseFunctionList(
     return null
   }
 
-  return matchDistinctConcepts(phrases, groups, matchesFunctionItem)
-}
-
-function matchDistinctConcepts(
-  phrases: (string | null)[],
-  groups: string[][],
-  matches: (phrase: string, alias: string) => boolean,
-): ConceptListMatch {
   const matched = new Set<number>()
-  for (const phrase of phrases) {
+  for (let index = 0; index < phrases.length; index += 1) {
+    const phrase = phrases[index]
     if (phrase === null) return { matchedGroups: 0, ambiguous: true }
     const candidates = groups.flatMap((group, groupIndex) =>
-      group.some((alias) => matches(phrase, alias))
+      group.some((alias) => matchesFunctionItem(phrase, alias))
         ? [groupIndex] : [],
     )
     if (candidates.length !== 1 || matched.has(candidates[0])) {
@@ -476,38 +469,76 @@ function matchDistinctConcepts(
   return { matchedGroups: matched.size, ambiguous: false }
 }
 
-// A sentence-ending period may hide the last concept. Only award additional
-// credit for a complete literal answer, never for a new fuzzy substring match.
+function isPlainConcept(value: string) {
+  return !/\b[A-Za-z]-[A-Za-z]\b/.test(value) && value.split(' ').every((word) =>
+    /^(?:[A-Z]-)?[A-Z]?[a-z]+(?:-[A-Z]?[a-z]+)*$/.test(word))
+}
+
+function matchesWholeConcept(phrase: string, alias: string) {
+  // Hyphens must be literal. Otherwise use the ordinary spelling and typo
+  // rules, with equal token counts so a substring cannot earn new credit.
+  if (phrase.includes('-') || alias.includes('-')) return phrase === alias
+  const actual = tokenize(phrase)
+  const expected = tokenize(alias)
+  return actual.length === expected.length && sequenceMatches(actual, expected)
+}
+
 function matchPeriodTerminatedConcepts(
   answer: string,
   groups: string[][],
-  required: number,
   correctAnswer: string,
 ) {
   const text = answer.trim()
-  if (!/^[A-Z]?[a-z]+(?:,?[ \t]+[A-Z]?[a-z]+)*\.$/.test(text) ||
-      !/[a-zA-Z]{3}\.$/.test(text) || NON_POSITIVE_FUNCTION_TEXT.test(text) ||
+  if (!/[a-zA-Z]{3}\.$/.test(text) || NON_POSITIVE_FUNCTION_TEXT.test(text) ||
       /\b(?:unless|rather|only|minus|exclude|excluding|excluded|versus|vs)\b/i.test(text)) return 0
+  const candidate = text.slice(0, -1).replace(/[ \t]+/g, ' ')
+  if (!candidate.split(', ').every(isPlainConcept)) return 0
 
-  const fold = (value: string) => value.toLowerCase().replace(/[ \t]+/g, ' ')
-  const separator = /, (?:and )?| and /i
+  // A plain spelling in the key can confirm a capitalized alias. Retain
+  // internal "and" and leave acronyms uppercase so they cannot confirm it.
   const canonical = correctAnswer.trim().replace(/\.$/, '').replace(/[ \t]+/g, ' ')
-  const plain = new Set([...groups.flat(), canonical, ...canonical.split(separator)]
-    .filter((value) => /^[A-Z]?[a-z]+(?:[ \t]+[A-Z]?[a-z]+)*$/.test(value))
-    .map(fold))
-
-  function countMatches(phrases: string[]) {
-    // Check every alias for ambiguity before requiring a plain spelling.
-    const { matchedGroups } = matchDistinctConcepts(
-      phrases, groups, (phrase, alias) => phrase === fold(alias),
-    )
-    return matchedGroups && phrases.every((phrase) => plain.has(phrase)) ? matchedGroups : 0
+    .split(/, (?:and )?/i).map((item) => item.split(/ and /i)
+      .map((part) => isPlainConcept(part) ? part.toLowerCase() : part).join(' and '))
+  const aliases = new Map<number, { key: string; group: number; plain: boolean }[]>()
+  for (const [group, terms] of groups.entries()) {
+    for (const term of terms) {
+      const value = term.replace(/[ \t]+/g, ' ')
+      if (!/^[A-Za-z]+(?:[ -][A-Za-z]+)*$/.test(value)) continue
+      const key = value.toLowerCase()
+      const plain = isPlainConcept(value) ||
+        canonical.some((item) => ` and ${item} and `.includes(` and ${key} and `))
+      const width = key.split(' ').length
+      const entries = aliases.get(width) ?? []
+      entries.push({ key, group, plain })
+      aliases.set(width, entries)
+    }
   }
 
-  const candidate = fold(text.slice(0, -1))
-  const parts = candidate.split(separator)
-  if (required === 1 && parts.length > 1 && countMatches([candidate]) === 1) return 1
-  return countMatches(parts)
+  // "and" may belong to a term. Try each alias width once per reachable
+  // boundary, retaining one distinct-group path or null for ambiguity.
+  const words = candidate.toLowerCase().replace(/, (?:and )?/g, ' , ').split(' ')
+  words.push(',')
+  const paths = new Map<number, Set<number> | null>([[0, new Set()]])
+  for (let start = 0; start < words.length; start++) {
+    const prior = paths.get(start)
+    if (prior === undefined) continue
+    for (const [width, terms] of aliases) {
+      const end = start + width
+      if (words[end] !== ',' && words[end] !== 'and') continue
+      const phrase = words.slice(start, end).join(' ')
+      if (phrase.includes(',')) continue
+      const matches = terms.filter(({ key }) => matchesWholeConcept(phrase, key))
+      if (!matches.length) continue
+      const group = matches[0].group
+      if (!prior || prior.has(group) || paths.has(end + 1) ||
+          matches.some((term) => term.group !== group) || !matches.some((term) => term.plain)) {
+        paths.set(end + 1, null)
+      } else {
+        paths.set(end + 1, new Set(prior).add(group))
+      }
+    }
+  }
+  return paths.get(words.length)?.size ?? 0
 }
 
 function gradeConceptAnswer(
@@ -549,10 +580,8 @@ function gradeConceptAnswer(
       ),
   ).length
   if (functionList === null && matchedGroups < requiredGroups && grading.grading_version === 2) {
-    const literalMatches = matchPeriodTerminatedConcepts(
-      answer, groups, requiredGroups, question.correct_answer,
-    )
-    if (literalMatches >= requiredGroups) matchedGroups = literalMatches
+    const completeMatches = matchPeriodTerminatedConcepts(answer, groups, question.correct_answer)
+    if (completeMatches >= requiredGroups) matchedGroups = completeMatches
   }
 
   const unexpectedNegation = hasUnexpectedNegation(

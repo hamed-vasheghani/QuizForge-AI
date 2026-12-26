@@ -178,6 +178,14 @@ for (const [alias, answer, expected] of [
   ['rib cage', 'Rib Cage.', true],
   ['heart and lungs', 'Heart and lungs.', true],
   ['brain', 'Braim.', false],
+  ['memory', 'memoru.', true],
+  ['memory', 'memorxx.', false],
+  ['memory', 'no memoru.', false],
+  ['memory', 'extra memoru.', false],
+  ['colour', 'color.', true],
+  ['T-cell', 'T-cell.', true],
+  ['short-term', 'Short-term.', true],
+  ['short-term', 'Short--term.', false],
   ['brain', 'Not brain.', false],
   ['brain', 'brain..', false],
   ['brain', 'extra brain.', false],
@@ -202,6 +210,16 @@ assertEqual(gradeShortAnswer({
   ...acronym,
   grading: { ...acronym.grading!, answer_groups: [['Adenosine triphosphate', 'ATP']] },
 }, 'atp.').correct, false)
+
+const compound = singleConceptQuestion('Research and development and cost')
+assertEqual(gradeShortAnswer({
+  ...compound,
+  grading: {
+    ...compound.grading!,
+    answer_groups: [['RESEARCH AND DEVELOPMENT'], ['cost']],
+    required_group_count: 2,
+  },
+}, 'Research and development and cost.').correct, true)
 
 assertEqual(
   gradeShortAnswer(

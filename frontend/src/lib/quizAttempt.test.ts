@@ -14,6 +14,7 @@ import {
   buildAiAnswerReviewKey,
 } from './answerFallback.ts'
 import { isHistoryQuestionCorrect } from './historyQuestionGrader.ts'
+import { buildCurrentDocumentSummary } from './quizHistoryAnalytics.ts'
 
 const gradingNone = {
   grading_version: 2,
@@ -132,6 +133,28 @@ for (const answer of [
 }
 const [partialReview] = buildAttemptReviewCases(mixed, [1, 'Heart.'], [1])
 assert.equal(partialReview.student_answer, 'Heart.')
+
+// Saved totals are snapshots. Weak-area selection uses the individual answers.
+const saved = { quiz_data: mixed, selected_answers: { 0: 1, 1: 'Heart and lungs.' }, score: 1, percentage: 50 }
+assert.equal(buildCurrentDocumentSummary('notes.pdf', [saved]).weakness, null)
+assert.equal(saved.percentage, 50)
+const missed = { ...saved, selected_answers: { 0: 1, 1: 'Heart.' } }
+assert.deepEqual(buildCurrentDocumentSummary('notes.pdf', [missed]).weakness.avoidQuestions, [organs.question])
+
+for (const [terms, response] of [
+  [['research and development', 'cost'], 'Research and development and cost.'],
+  [['T-cell'], 'T-cell.'],
+  [['memory'], 'memoru.'],
+]) {
+  const question = practiceItem('Name the concepts in the notes.', terms)
+  for (const answer of [response.slice(0, -1), response]) {
+    const attempt = { ...mixed, questions: [multipleChoice, question] }
+    assert.equal(calculateAttemptScore(attempt, [1, answer], {}), 2)
+    assert.equal(calculateAttemptScore({ ...practice, questions: [question] }, [answer], {}), 1)
+    assert.deepEqual(buildAttemptReviewCases(attempt, [1, answer], [1]), [])
+    assert.equal(isHistoryQuestionCorrect(question, answer), true)
+  }
+}
 
 assert.equal(calculateAttemptScore(practice, practiceAnswers, {}), 4)
 assert.deepEqual(getIncorrectQuestionIndexes(practice, practiceAnswers, {}), [1])
