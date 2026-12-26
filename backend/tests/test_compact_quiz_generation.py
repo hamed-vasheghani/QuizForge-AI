@@ -506,6 +506,14 @@ def test_weak_area_practice_still_rejects_invalid_generated_answers(monkeypatch,
     ('Support, movement, and protection.', [['support'], ['movement'], ['protection']], 3,
      'Support, movement, and protection'),
     ('Organ protection.', [['organ protection']], 1, 'Organ protection'),
+    ('Nervous system.', [['nervous system']], 1, 'Nervous system'),
+    ('Nervous System.', [['nervous system']], 1, 'Nervous System'),
+    ('Lungs.', [['lungs']], 1, 'Lungs'),
+    ('Heart.', [['heart'], ['lungs']], 2, 'Heart.'),
+    ('Lungs..', [['lungs']], 1, 'Lungs..'),
+    ('ATP.', [['ATP']], 1, 'ATP.'),
+    ('S1.2.', [['S1.2']], 1, 'S1.2.'),
+    ('Lungs.', [['lungs.'], ['lungs']], 1, 'Lungs.'),
     ('Heart and lungs.', [['heart and lungs']], 1, 'Heart and lungs'),
     ('The heart and the lungs.', [['the heart'], ['the lungs']], 2, 'The heart and the lungs'),
     ('Heart but not lungs.', [['heart'], ['lungs']], 2, 'Heart but not lungs.'),
@@ -523,10 +531,10 @@ def test_weak_area_practice_still_rejects_invalid_generated_answers(monkeypatch,
     ('Heart and lungs.', [['heart and lungs.']], 1, 'Heart and lungs.'),
     ('Two organs', [['two organs']], 1, 'Two organs'),
 ])
-def test_practice_period_repair_is_bounded_to_complete_plain_concepts(answer, groups, required, expected):
+def test_period_repair_is_bounded_to_complete_plain_concepts(answer, groups, required, expected):
     grading = service.ShortAnswerGradingSpec(grading_version=2, grading_mode='concepts',
         answer_groups=groups, required_group_count=required, numeric_value=0, numeric_tolerance=0, numeric_unit='')
-    assert service._practice_concept_answer(answer, grading) == expected
+    assert service._repair_concept_answer(answer, grading) == expected
 
 
 def targeted_practice_fixture():
@@ -557,6 +565,89 @@ def generate_targeted(monkeypatch, outputs, on_model_call=None, **kwargs):
     options = dict(avoid_questions=json.dumps(PRACTICE_MISSES))
     options.update(kwargs)
     return generate_practice(monkeypatch, outputs, on_model_call, **options)
+
+
+@pytest.mark.parametrize('mode', ['mixed', 'mixed_practice', 'short_answer', 'page_practice', 'targeted'])
+@pytest.mark.parametrize('answer,terms,valid', [
+    ('Heart and lungs.', ['Heart', 'lungs.'], True),
+    ('Heart and Lungs.', ['Heart', 'Lungs.'], True),
+    ('Heart.', ['Heart.'], False),
+    ('Heart or lungs.', ['Heart', 'or lungs.'], False),
+    ('Heart and lungs..', ['Heart', 'lungs..'], False),
+])
+def test_generated_concept_period_consistency(monkeypatch, mode, answer, terms, valid):
+    # Exercise each real response schema and its conversion before strict validation.
+    if mode == 'targeted':
+        payload, index = targeted_practice_fixture(), 1
+        payload['questions'][index]['answer_terms'] = terms
+        run = generate_targeted
+    elif mode == 'page_practice':
+        payload, index = practice_fixture(), 0
+        payload['questions'][index]['correct_answer'] = answer
+        run = generate_practice
+    else:
+        mixed = mode != 'short_answer'
+        payload, index = (compact(fifteen_hard_mixed()), 2) if mixed else (compact(fixtures(mode)), 0)
+        item = payload['questions'][index]
+        item.update(correct_answer=answer, accepted_answers=[answer])
+        item['grading'].update(answer_groups=[['heart'], ['lungs']], required_group_count=2)
+
+        def run(patch, outputs, callback):
+            return generate(patch, outputs, 'mixed' if mixed else mode, callback, difficulty='hard',
+                            question_count=len(payload['questions']),
+                            focus_pages='7' if mode == 'mixed_practice' else '')
+
+    calls = []
+
+    async def record_call():
+        calls.append('mock')
+
+    if not valid:
+        with pytest.raises(HTTPException) as failure:
+            run(monkeypatch, [payload], record_call)
+        assert failure.value.status_code == 502 and len(calls) == 2
+        return
+    result, requests = run(monkeypatch, [payload], record_call)
+    assert len(requests) == len(calls) == 1
+    question = result.questions[index]
+    assert question.correct_answer == answer[:-1]
+    assert question.accepted_answers == [answer[:-1]]
+    assert question.grading.answer_groups == [['heart'], ['lungs']]
+    assert question.grading.required_group_count == 2
+
+
+@pytest.mark.parametrize('mode,index', [('mixed', 2), ('short_answer', 0)])
+def test_period_repair_precedes_duplicate_checks_and_preserves_distinct_answers(monkeypatch, mode, index):
+    payload = compact(fixtures(mode))
+    item = payload['questions'][index]
+    item.update(correct_answer='Heart, lungs.', accepted_answers=['Heart, lungs', 'Heart, lungs.', 'Lungs and heart.'])
+    item['grading'].update(answer_groups=[['heart'], ['lungs']], required_group_count=2)
+    result, requests = generate(monkeypatch, [payload], mode)
+    assert len(requests) == 1
+    assert result.questions[index].correct_answer == 'Heart, lungs'
+    assert result.questions[index].accepted_answers == ['Heart, lungs', 'Lungs and heart']
+
+
+def test_mixed_period_collision_keeps_canonical_spelling(monkeypatch):
+    payload = compact(fixtures('mixed'))
+    item = payload['questions'][2]
+    item.update(correct_answer='Nervous system.', accepted_answers=['nervous system', 'Nervous system.'])
+    item['grading'].update(answer_groups=[['nervous system']], required_group_count=1)
+    result, requests = generate(monkeypatch, [payload], 'mixed')
+    assert len(requests) == 1
+    assert result.questions[2].correct_answer == 'Nervous system'
+    assert result.questions[2].accepted_answers == ['Nervous system']
+
+
+def test_mixed_period_repair_never_supplies_a_missing_answer_or_drops_a_partial_one(monkeypatch):
+    clean = compact(fixtures('mixed'))
+    for accepted in (['Lungs and heart.'], ['Heart and lungs.', 'Heart.']):
+        bad = copy.deepcopy(clean)
+        item = bad['questions'][2]
+        item.update(correct_answer='Heart and lungs.', accepted_answers=accepted)
+        item['grading'].update(answer_groups=[['heart'], ['lungs']], required_group_count=2)
+        result, requests = generate(monkeypatch, [bad, clean], 'mixed')
+        assert len(requests) == 2 and result == fixtures('mixed')
 
 
 def test_targeted_hard_practice_links_both_missed_topics_and_uses_atomic_names(monkeypatch):

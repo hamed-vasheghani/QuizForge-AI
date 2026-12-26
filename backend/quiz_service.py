@@ -170,6 +170,8 @@ def _targeted_answer(terms: list[str], grading: ShortAnswerGradingSpec) -> str:
     if not 1 <= required <= len(groups) or len(labels) != required:
         raise ValueError("Supply one canonical term for each required concept.")
 
+    # Each term must still match exactly one distinct group after repair.
+    labels = [_repair_concept_answer(label, grading, atomic=True) for label in labels]
     group_keys = [{_literal_alias_key(alias) for alias in group} for group in groups]
     matched = set()
     for label in labels:
@@ -187,8 +189,6 @@ def _targeted_answer(terms: list[str], grading: ShortAnswerGradingSpec) -> str:
 
 
 def expand_generated_quiz(generated):
-    if isinstance(generated, Quiz):
-        return generated  # Short-answer-only generation keeps the full rubric.
     questions = []
     for question in generated.questions:
         values = question.model_dump()
@@ -210,13 +210,18 @@ def expand_generated_quiz(generated):
                 values.pop("focus_question_id")
                 answer = _targeted_answer(values.pop("answer_terms"), question.grading)
             else:
-                answer = _practice_concept_answer(question.correct_answer, question.grading)
+                answer = question.correct_answer
             values.update(choices=[], correct_index=-1, correct_answer=answer,
                           accepted_answers=[answer, *alternates])
             if question.grading.grading_mode == "concepts":
                 values["grading"]["answer_groups"] = [
                     _deduplicate_concept_aliases(group) for group in question.grading.answer_groups
                 ]
+        if question.question_type == "short_answer" and question.grading.grading_mode == "concepts":
+            values["correct_answer"] = _repair_concept_answer(values["correct_answer"], question.grading)
+            values["accepted_answers"] = _repair_accepted_concepts(
+                values["accepted_answers"], values["correct_answer"], question.grading
+            )
         questions.append(values)
     return Quiz(title=generated.title, questions=questions)
 
@@ -281,7 +286,7 @@ def _is_positive_concept_alias_list(candidate: str, groups: list[list[str]], req
     return len(matched_groups) >= required
 
 
-def _practice_concept_answer(answer: str, grading: ShortAnswerGradingSpec) -> str:
+def _repair_concept_answer(answer: str, grading: ShortAnswerGradingSpec, *, atomic: bool = False) -> str:
     """Repair a sentence-final full stop only when it prevents a complete match.
 
     Require a full positive alias or a positive list of distinct full aliases,
@@ -292,21 +297,40 @@ def _practice_concept_answer(answer: str, grading: ShortAnswerGradingSpec) -> st
     if grading.grading_mode != "concepts":
         return answer
     stripped = answer.strip()
-    if not re.fullmatch(r"[A-Za-z]+(?:(?:[ \t]+|,[ \t]+)[A-Za-z]+)+\.", stripped):
+    if not re.fullmatch(r"[A-Za-z]+(?:(?:[ \t]+|,[ \t]+)[A-Za-z]+)*\.", stripped):
         return answer
     words = re.findall(r"[A-Za-z]+", stripped)
-    if (len(words[-1]) < 3 or not words[-1].islower()
+    if (len(words[-1]) < 3
             or any(not (word.islower() or word.istitle()) or word.isupper() for word in words)):
         return answer
     candidate = stripped[:-1]
     groups = grading.answer_groups
-    required = grading.required_group_count
+    required = 1 if atomic else grading.required_group_count
     if (1 <= required <= len(groups)
             and _is_positive_concept_alias_list(candidate, groups, required)
             and _matched_concept_groups(answer, groups) < required
             and _matched_concept_groups(candidate, groups) >= required):
         return candidate
     return answer
+
+
+def _repair_accepted_concepts(answers: list[str], canonical: str, grading: ShortAnswerGradingSpec) -> list[str]:
+    # Collapse only a newly coincident dotted/undotted pair. Leave pre-existing
+    # duplicates and every unsupported alternative for the normal mode checks.
+    originals = set()
+    positions = {}
+    repaired = []
+    for answer in answers:
+        candidate = _repair_concept_answer(answer, grading)
+        original = _literal_alias_key(answer)
+        key = _literal_alias_key(candidate)
+        if key not in positions or original in originals:
+            positions[key] = len(repaired)
+            repaired.append(candidate)
+        elif candidate == canonical:
+            repaired[positions[key]] = candidate
+        originals.add(original)
+    return repaired
 
 
 def _remove_redundant_concept_variants(quiz: Quiz) -> None:
