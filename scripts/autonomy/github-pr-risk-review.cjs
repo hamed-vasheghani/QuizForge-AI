@@ -3,6 +3,8 @@
 // Read-only GitHub evidence inspection. This module is deliberately not wired
 // to the automatic-merge evaluator and never grants merge authority.
 const crypto = require('node:crypto')
+const { isDeepStrictEqual } = require('node:util')
+const { exactRequiredGate, gateRunIdFromUrl } = require('./github-native-preflight.cjs')
 
 const REPOSITORY = 'hamed-vasheghani/QuizForge-AI'
 const REPOSITORY_ID = 1307099196
@@ -35,7 +37,7 @@ const TRUSTED_WORKFLOW_BLOBS = Object.freeze({
   '.github/workflows/aws-production-inventory.yml':'e5572c4b94566e4c783c46cadf6e17f12180c488',
   '.github/workflows/aws-staging-ai-budget.yml':'9c78fff515dac04a49a020121465952ff70aefa6',
   '.github/workflows/backend-ecr.yml':'9773184f818d0fd313b9955723b02e1de8c2fb28',
-  '.github/workflows/ci.yml':'a91ee394f9fdbcfe0149e558c542c70f9c3ddb18',
+  '.github/workflows/ci.yml':'5252c924df525a0ff33b95ca552f06dc9dc98c50',
   '.github/workflows/cognito-sms-activation.yml':'6fb9744da4096ffa60052c356198d433c25eaaec',
   '.github/workflows/desktop-auth-readiness.yml':'36f487901e7c0fe2d6d7da6839c157eae0839746',
   '.github/workflows/desktop-native-client-registration.yml':'6f6527d6763b311474af718d1a178d52a4537050',
@@ -266,7 +268,7 @@ function reconcileProtected(files, workflows, code, manual) {
   return true
 }
 
-function validatedFileList(files, expectedCount) {
+function validatedFileList(files, expectedCount, strictPatch = false) {
   if (!Array.isArray(files) || files.length !== expectedCount || files.length > MAX_FILES) return null
   const seen = new Set()
   const normalized = []
@@ -283,6 +285,9 @@ function validatedFileList(files, expectedCount) {
     if (file.status !== 'renamed' && file.previous_filename !== undefined && file.previous_filename !== null) return null
     diffBytes += Buffer.byteLength(file.patch,'utf8')
     if (diffBytes > MAX_DIFF_BYTES) return null
+    if (strictPatch && (!file.patch.startsWith('@@ ') || !file.changes ||
+        (file.patch.match(/^\+/gm) ?? []).length !== file.additions ||
+        (file.patch.match(/^-/gm) ?? []).length !== file.deletions)) return null
     normalized.push({
       filename:file.filename,status:file.status,previous_filename:file.previous_filename ?? null,
       sha:file.sha,additions:file.additions,deletions:file.deletions,changes:file.changes,patch:file.patch,
@@ -291,6 +296,13 @@ function validatedFileList(files, expectedCount) {
   normalized.sort((a,b) => a.filename.localeCompare(b.filename))
   const serialized = JSON.stringify(normalized)
   return {files:normalized,diffSha256:sha256(serialized),diffBytes}
+}
+
+// A local pin for the file list the Merge Manager actually reviewed.
+// This is never substituted for authenticated observations.
+function digestReviewedFiles(files) {
+  if (!Array.isArray(files) || files.length === 0) return null
+  return validatedFileList(files,files.length,true)?.diffSha256 ?? null
 }
 
 const HIGH_RISK_PATH_RE = /(?:^|\/)(?:auth|authentication|authorization|permissions?|secrets?|credentials?|identity|oauth|cognito|billing|payments?|database|migrations?|schema|terraform|infrastructure|infra|deployment|deploy|production|release|security|grading|grounding|validator|merge-queue|merge-policy)(?:\/|\.|-|$)/i
@@ -333,13 +345,14 @@ function classifyRisk(fileSet) {
   return {risk:'low_risk',categories:[...categories].sort(),highRiskPaths:[],workflowEffects}
 }
 
-function expectedRuleTypes(rules) {
+function expectedRuleTypes(rules, requireQueue) {
   const required = ['deletion','non_fast_forward','pull_request','required_status_checks']
+  if (requireQueue) required.push('merge_queue')
   return Array.isArray(rules) && rules.length === required.length &&
     required.every(type => rules.some(rule => rule?.type === type))
 }
 
-function checkProtectedRules(ruleset, manual) {
+function checkProtectedRules(ruleset, manual, requireQueue) {
   // Read-only installations cannot see bypass actors. Absence is never proof
   // of an empty list. Only the separate non-authorizing report can flag it.
   const hidden = ruleset && !Object.hasOwn(ruleset,'bypass_actors')
@@ -347,7 +360,7 @@ function checkProtectedRules(ruleset, manual) {
   else if (!Array.isArray(ruleset?.bypass_actors) || ruleset.bypass_actors.length !== 0) return null
   if (ruleset?.id !== RULESET_ID || ruleset.enforcement !== 'active' ||
       ruleset.source_type !== 'Repository' || ruleset.source !== REPOSITORY ||
-      ruleset.target !== 'branch' || !expectedRuleTypes(ruleset.rules) ||
+      ruleset.target !== 'branch' || !expectedRuleTypes(ruleset.rules,requireQueue) ||
       !Array.isArray(ruleset.conditions?.ref_name?.include) ||
       !ruleset.conditions.ref_name.include.includes('~DEFAULT_BRANCH') ||
       !Array.isArray(ruleset.conditions.ref_name.exclude) ||
@@ -375,8 +388,22 @@ function checkRulesetInventory(rulesets) {
   return true
 }
 
-function checkEffectiveRules(effective, ruleset) {
-  if (!expectedRuleTypes(effective)) return null
+// The stricter preflight requires the same queue in the protected ruleset
+// and the rules actually applied to main. A queue elsewhere isn't a guard.
+function enforcedQueue(ruleset, effective) {
+  const queue = rules => Array.isArray(rules) && rules.find(r => r?.type === 'merge_queue')?.parameters
+  const config = queue(ruleset?.rules)
+  return config && isDeepStrictEqual(config,queue(effective)) &&
+    ['ALLGREEN','HEADGREEN'].includes(config.grouping_strategy) &&
+    ['MERGE','SQUASH','REBASE'].includes(config.merge_method) &&
+    ['check_response_timeout_minutes','max_entries_to_build','max_entries_to_merge','min_entries_to_merge']
+      .every(key => Number.isSafeInteger(config[key]) && config[key] > 0) &&
+    config.min_entries_to_merge <= config.max_entries_to_merge &&
+    Number.isSafeInteger(config.min_entries_to_merge_wait_minutes) && config.min_entries_to_merge_wait_minutes >= 0
+}
+
+function checkEffectiveRules(effective, ruleset, requireQueue) {
+  if (!expectedRuleTypes(effective,requireQueue)) return null
   if (effective.some(rule => rule.ruleset_id !== RULESET_ID ||
       rule.ruleset_source_type !== 'Repository' || rule.ruleset_source !== REPOSITORY)) return null
   const pull = effective.find(rule => rule.type === 'pull_request')?.parameters
@@ -433,11 +460,11 @@ function validComment(comment) {
     Number.isFinite(Date.parse(comment.updated_at))
 }
 
-async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = false, recheck = false } = {}) {
+async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = false, recheck = false, requireQueue = false } = {}) {
   // Only the first reporting pass exposes a fixed diagnostic. A failed recheck
   // still indicates drift, and strict callers keep their original denial.
   function invalid(reason) {
-    if (disposition && !recheck) throw new GitHubReadError(reason)
+    if ((disposition || requireQueue) && !recheck) throw new GitHubReadError(reason)
     return null
   }
   const manual = disposition ? new Set() : null
@@ -450,10 +477,11 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
   ])
   if (repo?.id !== REPOSITORY_ID || repo.owner?.id !== OWNER_ID || repo.full_name !== REPOSITORY ||
       repo.default_branch !== TARGET) return invalid('repository_evidence_invalid')
+  if (requireQueue && !enforcedQueue(ruleset,effectiveRules)) return invalid('merge_queue_not_enforced')
   // A hidden setting is never proof that auto-merge is disabled. Only report
   // it for owner inspection if GitHub explicitly reports no pending merge.
   const prSettingVisible = pr && Object.hasOwn(pr,'auto_merge')
-  if (prSettingVisible && pr.auto_merge !== null) return invalid('auto_merge_evidence_invalid')
+  if ((prSettingVisible || requireQueue) && pr?.auto_merge !== null) return invalid('auto_merge_evidence_invalid')
   if (!Object.hasOwn(repo,'allow_auto_merge')) {
     if (!manual || !prSettingVisible) return invalid('auto_merge_evidence_invalid')
     manual.add('owner_auto_merge_check')
@@ -468,9 +496,9 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
       pr.changed_files < 1 || pr.changed_files > MAX_FILES || !Number.isSafeInteger(pr.user?.id)) {
     return invalid('pull_request_evidence_invalid')
   }
-  const rules = checkProtectedRules(ruleset,manual)
+  const rules = checkProtectedRules(ruleset,manual,requireQueue)
   if (!rules || !checkRulesetInventory(rulesets)) return invalid('ruleset_evidence_invalid')
-  const effectiveRulesSha256 = checkEffectiveRules(effectiveRules,ruleset)
+  const effectiveRulesSha256 = checkEffectiveRules(effectiveRules,ruleset,requireQueue)
   if (!effectiveRulesSha256) return invalid('effective_rules_evidence_invalid')
   if (classicProtection?.__httpStatus !== 404) return invalid('classic_protection_evidence_invalid')
   const [filesRaw,reviews,comments,discussion,checkRuns,workflowBase,workflowHead,codeRows] = await Promise.all([
@@ -484,8 +512,10 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
   ])
   if (!workflowBase || !workflowHead) return invalid('workflow_inventory_invalid')
   if (!codeRows) return invalid('verifier_inventory_invalid')
-  const fileSet = validatedFileList(filesRaw,pr.changed_files)
+  const fileSet = validatedFileList(filesRaw,pr.changed_files,requireQueue)
   if (!fileSet) return invalid('diff_evidence_invalid')
+  if (requireQueue && ['additions','deletions'].some(field =>
+    pr[field] !== filesRaw.reduce((sum,file) => sum + file[field],0))) return invalid('diff_evidence_invalid')
   if (!reconcileProtected(fileSet.files,workflowHead,codeRows,manual)) return invalid('protected_diff_inconsistent')
   const reviewEvidence = verifyReviews(reviews,pr,headSha,rules.requiredApprovals,manual)
   if (!reviewEvidence) return invalid('review_evidence_invalid')
@@ -519,8 +549,7 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
   }
   const gate = checks.find(check => check.name === REQUIRED_GATE)
   if (!gate || gate.appId !== ACTIONS_APP_ID) return invalid('required_check_evidence_invalid')
-  const gateRunId = Number((checkRuns.find(check => check.id === gate.checkRunId)?.details_url ?? '').match(
-    /^https:\/\/github\.com\/hamed-vasheghani\/QuizForge-AI\/actions\/runs\/([1-9][0-9]*)\/job\/[1-9][0-9]*$/)?.[1])
+  const gateRunId = gateRunIdFromUrl(checkRuns.find(check => check.id === gate.checkRunId)?.details_url)
   if (!Number.isSafeInteger(gateRunId)) return invalid('required_check_evidence_invalid')
   const [run,associatedPrs] = await Promise.all([
     read(API + '/actions/runs/' + gateRunId),
@@ -535,6 +564,12 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
     item.head?.repo?.id === REPOSITORY_ID && item.head?.sha === headSha &&
     item.base?.repo?.id === REPOSITORY_ID && item.base?.ref === TARGET && item.base?.sha === baseSha)
   const runAssociations = run?.pull_requests
+  if (requireQueue && (!Number.isSafeInteger(run?.check_suite_id) || run.check_suite_id < 1 ||
+      !exactRequiredGate({total_count:checkRuns.length,check_runs:checkRuns},
+        {headSha,checkId:gate.checkRunId,checkSuiteId:run.check_suite_id,runId:expectedRequiredRunId}) ||
+      runAssociations?.length > 1 ||
+      associatedPrs?.filter(item => item.state === 'open' && item.head?.sha === headSha &&
+        item.base?.ref === TARGET).length !== 1)) return invalid('required_run_evidence_invalid')
   const runAssociationAgrees = runAssociations === undefined ||
     (Array.isArray(runAssociations) && (runAssociations.length === 0 ||
       (runAssociations.every(item => Number.isSafeInteger(item?.number) && item.number > 0 &&
@@ -557,6 +592,7 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
     diffSha256:fileSet.diffSha256,changedFiles:fileSet.files.length,diffBytes:fileSet.diffBytes,
     risk,reviewEvidence,reviewEvidenceSha256:sha256(JSON.stringify(reviews)),
     rulesetSha256:rules.rulesetSha256,effectiveRulesSha256,checks,workflowRunId:gateRunId,
+    ...(requireQueue ? {checkSuiteId:run.check_suite_id} : {}),
     reviewThreads:comments.length ? 'resolution_unknown' : 'none_reported_by_rest',
     ...(manual ? {
       manualChecks:[...manual].sort(),
@@ -600,7 +636,22 @@ async function inspectGithubPrRiskReview(options) {
 function inspectWorkflowDisposition(options) { return inspectRun(options,true) }
 function inspectGithubWorkflowRunRiskReview(options) { return inspectRun(options,false) }
 
-async function inspectRun(options,disposition) {
+// The five inputs are comparison pins only. All observations, including the
+// workflow association and normalized diff digest, come from fresh API reads.
+async function inspectLowRiskPreflight(options) {
+  const keys = ['prNumber','headSha','baseSha','diffSha256','workflowRunId']
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).length !== keys.length || !keys.every(key => Object.hasOwn(options,key))) {
+    return blocked('invalid_input')
+  }
+  const {prNumber,headSha,baseSha,diffSha256,workflowRunId} = options
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1 ||
+      typeof headSha !== 'string' || !SHA.test(headSha) || typeof baseSha !== 'string' || !SHA.test(baseSha) ||
+      typeof diffSha256 !== 'string' || !SHA256.test(diffSha256)) return blocked('invalid_input')
+  return inspectRun({workflowRunId},false,{prNumber,headSha,baseSha,diffSha256})
+}
+
+async function inspectRun(options,disposition,expected) {
   if (options === null || typeof options !== 'object' || Array.isArray(options) ||
       !Number.isSafeInteger(options.workflowRunId) || options.workflowRunId < 1 ||
       Object.keys(options).some(key => key !== 'workflowRunId')) return blocked('invalid_input')
@@ -621,13 +672,28 @@ async function inspectRun(options,disposition) {
       pr.base?.repo?.id === REPOSITORY_ID && Number.isSafeInteger(pr.number) && pr.number > 0)
     if (candidates.length !== 1) return blocked('trigger_pr_association_ambiguous')
     const prNumber = candidates[0].number
-    const first = await snapshot(prNumber,read,options.workflowRunId,{disposition})
+    const mode = {disposition,requireQueue:!!expected}
+    const first = await snapshot(prNumber,read,options.workflowRunId,mode)
     if (!first) return blocked('evidence_missing_stale_or_untrusted')
-    const second = await snapshot(prNumber,read,options.workflowRunId,{disposition,recheck:true})
+    if (expected && (prNumber !== expected.prNumber || first.headSha !== expected.headSha ||
+        first.headSha !== triggerRun.head_sha || first.baseSha !== expected.baseSha ||
+        first.diffSha256 !== expected.diffSha256 || first.checkSuiteId !== triggerRun.check_suite_id)) {
+      return blocked('candidate_scope_mismatch')
+    }
+    const second = await snapshot(prNumber,read,options.workflowRunId,{...mode,recheck:true})
     const finalTriggerRun = await read(API + '/actions/runs/' + options.workflowRunId)
     if (!second || JSON.stringify(first) !== JSON.stringify(second) ||
         JSON.stringify(triggerRun) !== JSON.stringify(finalTriggerRun)) {
       return blocked('state_changed_during_inspection')
+    }
+    if (expected) {
+      if (first.risk.risk !== 'low_risk') return blocked('candidate_not_low_risk')
+      return Object.freeze({status:'OBSERVATION_ONLY',mergeAuthorized:false,reason:'independent_review_required',
+        repositoryId:REPOSITORY_ID,prNumber,target:TARGET,headSha:first.headSha,baseSha:first.baseSha,
+        diffSha256:first.diffSha256,workflowRunId:first.workflowRunId,checkSuiteId:first.checkSuiteId,
+        requiredGateCheckId:first.checks.find(check => check.name === REQUIRED_GATE).checkRunId,
+        risk:'low_risk',mergeQueueEnforced:true,rulesetId:RULESET_ID,
+        pendingAssessments:Object.freeze(['reviewer','qa','security','applicable_specialists','merge_manager'])})
     }
     if (disposition && first.manualChecks.length && first.risk.risk !== 'unknown') {
       return Object.freeze({status:'MANUAL_REVIEW_REQUIRED',mergeAuthorized:false,
@@ -653,6 +719,7 @@ async function inspectRun(options,disposition) {
 }
 
 module.exports = {
-  inspectGithubPrRiskReview, inspectGithubWorkflowRunRiskReview, inspectWorkflowDisposition, classifyRisk, WORKFLOW_EFFECT_RULES,
+  inspectGithubPrRiskReview, inspectGithubWorkflowRunRiskReview, inspectWorkflowDisposition, inspectLowRiskPreflight,
+  digestReviewedFiles, classifyRisk, WORKFLOW_EFFECT_RULES,
   TRUSTED_WORKFLOW_BLOBS, TRUSTED_CODE_PATHS,
 }

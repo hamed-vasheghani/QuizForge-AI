@@ -5,20 +5,23 @@ const path = require('node:path')
 const os = require('node:os')
 const { spawn, spawnSync, execFileSync } = require('node:child_process')
 const { DatabaseSync } = require('node:sqlite')
+const { startBatch, drain, digest } = require('./continuation-worker.cjs')
 const { ask } = require('./local-agent.cjs')
-const { unsafeOutput, validateRequest, request, consume } = require('./agent-graph.cjs')
+const { unsafeOutput, validateRequest, request, consume, rejectCandidate } = require('./agent-graph.cjs')
 const { validateWorkflow } = require('./integration-coordinator.cjs')
 
 const isolated = path.basename(__filename) === 'private-worker.cjs'
 const root = isolated ? process.cwd() : path.resolve(__dirname, '../..')
 const usage = `node scripts/autonomy/agent-runner.cjs COMMAND NAME [JOB.json] [--background]
   start  NAME JOB.json   New run against committed HEAD. Pick a unique lowercase slug.
+  prepare NAME BATCH.json Save a watch for later resume (quizforge-watch@.service).
+  watch  NAME BATCH.json Wait for one verified #549 signal and drain approved jobs.
   resume NAME            Continue from the last saved phase with the ORIGINAL budget.
   status NAME            Show progress, specialist briefs and check evidence.
   stop   NAME            Revoke this run permanently. Discard any in-flight answer.
-  patch  NAME            Print a proposed Git patch for independent review.
+  patch  NAME [INDEX]    Print a proposed Git patch for independent review.
 
-Use --background on start/resume for a detached crash supervisor. To survive a
+Use --background on start/watch/resume for a detached crash supervisor. To survive a
 host reboot, schedule 'resume NAME' on login from a trusted, pinned installation.
 Keep ~/.quizforge-runs private. Node >=22.18, Python 3 for .py, Git, trusted
 offline llama.cpp on 127.0.0.1:8080. Never supply secrets. No cloud fallback.
@@ -27,10 +30,27 @@ Example job (1-8 existing source files, 1-60 local calls, 1-120 minutes):
  "files":[{"path":"backend/quiz_validation.py","includes":["new_name"],"excludes":["old_name"]}]}
 Supported: backend/*.py, frontend/src or desktop/src .ts/.js/.mjs/.cjs.
 Checks parse syntax and test required/forbidden literals. Model critiques are
-advisory. No candidate code runs, no auto-apply, approval, deployment or merge.`
+advisory. Plain start never runs candidate code. No auto-apply, approval or merge.
+watch only: run from a trusted pinned repository root. BATCH.json is
+{"baseSha":"<HEAD>","afterId":8120326185,"minutes":90,"jobs":[<job>,...]}.
+Set afterId to the last processed comment ID. Review any blockedComment
+(single-parent merge) before preparing a new batch past it. A newer verified merge wakes
+all jobs once. One independent file per job, 60 calls total, 1-1440 minutes
+including polling every 15 minutes. Use a dedicated private account. Check
+status for 1-based patch INDEX and SHA256. For proposals see
+node scripts/autonomy/candidate-pr.cjs --help. Requires local Docker with
+a private rootless Linux socket and the preloaded pinned image given by
+node scripts/autonomy/isolated-checks.cjs --help. Reports are advisory.
+Use a fresh main checkout for publication. If a new main signal moves
+the base, reconcile and review the patch again on the new pin.
+Supported watch paths:
+${require('./isolated-checks.cjs').supportedPaths.join(', ')}`
 
+const gitEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull,
+  GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' }
 function git(...args) {
-  return execFileSync('git', args, { cwd: root, maxBuffer: 300000, stdio: ['ignore', 'pipe', 'pipe'] })
+  return execFileSync('git', args, { cwd: root, env: gitEnv, maxBuffer: 300000, stdio: ['ignore', 'pipe', 'pipe'] })
 }
 const head = () => git('rev-parse', '--verify', 'HEAD').toString().trim()
 function sources(sha, job) {
@@ -61,7 +81,7 @@ function patch(state) {
       }
     }
     const diff = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-prefix', '--', 'a', 'b'],
-      { cwd: dir, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 })
+      { cwd: dir, env: gitEnv, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 })
     if (diff.status !== 1) throw new Error('No candidate diff available')
     if (unsafeOutput(diff.stdout)) {
       throw new Error('Unsafe patch output')
@@ -72,7 +92,13 @@ function patch(state) {
   }
 }
 
-function openRun(name, job, home = os.homedir()) {
+function makeRun(job, sha) {
+  validateRequest(job)
+  return { version: 1, root, sha, job, source: sources(sha, job), calls: 0, history: [],
+    deadline: Date.now() + job.minutes * 60000, status: 'active' }
+}
+
+function openRun(name, job, home = os.homedir(), watch = false) {
   if (!/^[a-z][a-z0-9-]{1,49}$/.test(name ?? '')) throw new Error('Expected a run slug')
   const dir = path.join(home, '.quizforge-runs')
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -83,10 +109,8 @@ function openRun(name, job, home = os.homedir()) {
   const file = path.join(dir, name + '.sqlite')
   let initial
   if (job) {
-    validateRequest(job)
     const sha = head()
-    initial = { version: 1, root, sha, job, source: sources(sha, job), calls: 0, history: [],
-      deadline: Date.now() + job.minutes * 60000, status: 'active' }
+    initial = watch ? { version: 1, root, sha, ...startBatch(job, sha, makeRun) } : makeRun(job, sha)
     fs.closeSync(fs.openSync(file, 'wx', 0o600))
   } else if (!fs.lstatSync(file).isFile()) throw new Error('Invalid run file')
   const db = new DatabaseSync(file)
@@ -104,6 +128,17 @@ function openRun(name, job, home = os.homedir()) {
   }
   return {
     read,
+    // Deduplicate across concurrent workers and restarts under this account.
+    // A crash between claiming and saving can only resume the original run.
+    claim(signal, batch) {
+      const claims = new DatabaseSync(path.join(dir, 'continuation-claims.db'))
+      try {
+        claims.exec('PRAGMA busy_timeout=2000; CREATE TABLE IF NOT EXISTS claims (sha TEXT PRIMARY KEY, owner TEXT)')
+        const owner = JSON.stringify([root, name, batch.sha, batch.deadline])
+        claims.prepare('INSERT OR IGNORE INTO claims VALUES (?, ?)').run(signal.sha, owner)
+        return claims.prepare('SELECT owner FROM claims WHERE sha=?').get(signal.sha).owner === owner
+      } finally { claims.close() }
+    },
     stop: () => db.exec('UPDATE run SET revoked=1'),
     save: state => db.prepare('UPDATE run SET snapshot=? WHERE revoked=0').run(JSON.stringify(state)).changes === 1,
     close: () => db.close(),
@@ -121,7 +156,11 @@ function openRun(name, job, home = os.homedir()) {
   }
 }
 
-async function run(store, infer = ask) {
+async function run(store, infer = ask, test) {
+  if (store.read().spec) {
+    if (process.cwd() !== root || head() !== store.read().sha) throw new Error('Expected pinned repository root')
+    return drain(store, (child, check) => run(child, infer, check))
+  }
   return store.exclusive(async () => {
     const state = store.read()
     validateRequest(state.job)
@@ -144,7 +183,19 @@ async function run(store, infer = ask) {
         if (store.read().status === 'stopped') break
         if (head() !== state.sha) throw new Error('HEAD changed during the run')
         if (Date.now() >= state.deadline) state.status = 'budget_reached'
-        else consume(state, reply)
+        else {
+          consume(state, reply)
+          const work = state.work?.[event.task]
+          if (test && role === 'developer' && work?.phase === 'review') {
+            const result = await test(state.sha, work.candidate)
+            if (store.read().status === 'stopped') break
+            if (head() !== state.sha) throw new Error('HEAD changed during isolated checks')
+            if (Date.now() >= state.deadline) state.status = 'budget_reached'
+            else if (result.passed === false) rejectCandidate(state, 'Isolated application tests failed')
+            else if (result.passed === true) event.suites = result.suites
+            else throw new Error('Missing isolated result')
+          }
+        }
         event.result = 'returned'
         if (!store.save(state)) break
       } catch (error) {
@@ -161,8 +212,16 @@ async function run(store, infer = ask) {
 }
 
 function status(state) {
-  const { status, sha, calls, deadline, history, tasks, work, graph, job } = state
-  return { status, sha, calls, limit: job.calls, deadline: new Date(deadline), history, tasks,
+  if (state.spec) return { status: state.status, sha: state.sha, signal: state.signal,
+    deadline: new Date(state.deadline).toISOString(), nextPoll: state.signal ? undefined : state.nextPoll,
+    cursor: state.cursor ?? state.spec.afterId, blockedComment: state.blockedComment,
+    readFailures: state.attempts, jobs: state.jobs.map((job, i) => ({
+      index: i + 1, ...status(job), publication: job.publication,
+      ...(state.status !== 'stopped' && job.status === 'needs_review' && head() === state.sha
+        ? { patchSha256: digest(patch(job)) } : {}),
+    })) }
+  const { status: phase, sha, calls, deadline, history, tasks, work, graph, job } = state
+  return { status: phase, sha, calls, limit: job.calls, deadline: deadline === null ? null : new Date(deadline), history, tasks,
     selected: graph?.selectedTaskId, progress: Object.entries(work ?? {}).map(([id, w]) => {
       const { candidate, ...details } = w
       return { id, ...details }
@@ -171,7 +230,7 @@ function status(state) {
 
 // A checkout switch must never change what a detached supervisor executes.
 const resumable = state => ['active', 'interrupted'].includes(state.status)
-const modules = ['agent-runner', 'agent-graph', 'candidate-checks', 'local-agent',
+const modules = ['continuation-source', 'continuation-worker', 'isolated-checks', 'agent-runner', 'agent-graph', 'candidate-checks', 'local-agent',
   'integration-coordinator', 'automatic-merge-policy', 'trusted-integration-verifier']
 const filename = module => module === 'agent-runner' ? 'private-worker.cjs' : module + '.cjs'
 
@@ -186,7 +245,9 @@ function background(name, state) {
       fs.writeFileSync(path.join(dir, filename(module)), data, { flag: 'wx', mode: 0o600 })
     }
     const child = spawn(process.execPath, [path.join(dir, 'private-worker.cjs'), 'supervise', name],
-      { cwd: root, detached: true, stdio: 'ignore', env: { ...process.env, NODE_OPTIONS: '', NODE_PATH: '' } })
+      { cwd: root, detached: true, stdio: 'ignore', env: Object.fromEntries(
+        ['HOME', 'USERPROFILE', 'SystemRoot', 'PATH', 'TMPDIR', 'TEMP', 'TMP', 'LOCALAPPDATA']
+          .filter(k => process.env[k]).map(k => [k, process.env[k]])) })
     child.unref()
   } catch (error) {
     fs.rmSync(dir, { recursive: true, force: true })
@@ -219,14 +280,20 @@ async function main(args) {
   const detached = args.at(-1) === '--background'
   if (detached) args.pop()
   const [action, name, spec] = args
-  if (!['start', 'resume', 'status', 'stop', 'patch', 'supervise'].includes(action) ||
-      args.length !== (action === 'start' ? 3 : 2) ||
-      (detached && !['start', 'resume'].includes(action))) throw new Error(usage)
-  const job = action === 'start' ? JSON.parse(fs.readFileSync(spec, 'utf8')) : undefined
-  if (action === 'start') validateRequest(job)
-  const store = openRun(name, job)
+  const creating = ['start', 'watch', 'prepare'].includes(action)
+  if (!['start', 'watch', 'prepare', 'resume', 'status', 'stop', 'patch', 'supervise'].includes(action) ||
+      args.length !== (creating || action === 'patch' && spec ? 3 : 2) ||
+      (detached && !['start','watch','resume'].includes(action))) throw new Error(usage)
+  const job = creating ? JSON.parse(fs.readFileSync(spec, 'utf8')) : undefined
+  if (creating && !job) throw new Error('Missing job')
+  const store = openRun(name, job, os.homedir(), ['watch', 'prepare'].includes(action))
   try {
-    if (action === 'patch') return process.stdout.write(patch(store.read()))
+    if (action === 'patch') {
+      const state = store.read()
+      if (state.status === 'stopped') throw new Error('Stopped')
+      if (state.spec ? !/^[1-9]$/.test(spec) || !state.jobs[spec - 1] : spec) throw new Error(usage)
+      return process.stdout.write(patch(state.spec ? state.jobs[spec - 1] : state))
+    }
     if (action === 'supervise') {
       if (!isolated) throw new Error('Use --background')
       return await supervise(name, store)
@@ -234,7 +301,7 @@ async function main(args) {
     if (action === 'stop') store.stop()
     if (detached) {
       background(name, store.read())
-    } else if (['start', 'resume'].includes(action)) await run(store)
+    } else if (['start', 'watch', 'resume'].includes(action)) await run(store)
     console.log(printable(status(store.read())))
   } finally {
     store.close()

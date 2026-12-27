@@ -4,8 +4,9 @@
 // envelope and authenticated API observations; it never checks out or executes
 // the triggering PR's code, reads artifacts/caches, or authorizes a merge.
 const fs = require('node:fs')
+const path = require('node:path')
 const { execFileSync } = require('node:child_process')
-const { inspectWorkflowDisposition } = require('./github-pr-risk-review.cjs')
+const { inspectWorkflowDisposition, inspectLowRiskPreflight, digestReviewedFiles, TRUSTED_CODE_PATHS } = require('./github-pr-risk-review.cjs')
 
 const REPOSITORY = 'hamed-vasheghani/QuizForge-AI'
 const REPOSITORY_ID = 1307099196
@@ -107,7 +108,60 @@ function reportOutcome(report, reporting, emit) {
   return 0
 }
 
+// Run only from an independently trusted main checkout. Detect accidental
+// checkout drift, including local edits to the verifier, without passing the
+// read credential to Git. GitHub independently binds main to this base SHA.
+function matchesCheckout(baseSha) {
+  const cwd = path.resolve(__dirname,'../..')
+  const git = (...args) => execFileSync('git',['--no-replace-objects',...args],{
+    cwd,stdio:['ignore','pipe','ignore'],env:{PATH:process.env.PATH,SystemRoot:process.env.SystemRoot},
+  })
+  return git('rev-parse','HEAD').toString().trim() === baseSha && TRUSTED_CODE_PATHS.every(file =>
+    git('cat-file','blob',baseSha + ':' + file).equals(fs.readFileSync(path.join(cwd,file))))
+}
+
+async function lowRiskReport(args) {
+  const [pr,headSha,baseSha,diffSha256,run] = args
+  if (args.length !== 5 || !/^[1-9]\d*$/.test(pr) || !/^[1-9]\d*$/.test(run) ||
+      !SHA.test(headSha) || !SHA.test(baseSha) || !SHA256.test(diffSha256)) return unverified('invalid_input')
+  try {
+    if (!matchesCheckout(baseSha)) return unverified('trusted_checkout_sha_mismatch')
+    const report = await inspectLowRiskPreflight({prNumber:Number(pr),headSha,baseSha,diffSha256,workflowRunId:Number(run)})
+    return matchesCheckout(baseSha) ? report : unverified('trusted_checkout_sha_mismatch')
+  } catch {
+    return unverified('trusted_runtime_unavailable_or_invalid')
+  }
+}
+
 async function main() {
+  if (process.argv[2] === '--help') {
+    console.log('Merge Manager: node scripts/autonomy/run-trusted-github-verifier.cjs --low-risk PR HEAD_SHA BASE_SHA DIFF_SHA256 CI_RUN_ID\n' +
+      'Use a trusted main checkout and QUIZFORGE_GITHUB_READ_TOKEN. To compute DIFF_SHA256 offline,\n' +
+      'pipe the reviewed GitHub PR files JSON array (all pages combined) into --digest-files.\n' +
+      'Exit 0 records read-only observations only. Independent assessments and separate authorization remain required.')
+    return
+  }
+  if (process.argv[2] === '--digest-files' && process.argv.length === 3) {
+    try {
+      const chunks = []
+      let size = 0
+      for await (const chunk of process.stdin) {
+        size += chunk.length
+        if (size > 16 * 1024 * 1024) throw new Error()
+        chunks.push(chunk)
+      }
+      const digest = digestReviewedFiles(JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks))))
+      if (digest) return console.log(digest)
+    } catch { /* Discard invalid or oversized input. */ }
+    process.exitCode = 1
+    return
+  }
+  if (process.argv[2] === '--low-risk') {
+    const report = await lowRiskReport(process.argv.slice(3))
+    process.stdout.write(JSON.stringify(report) + '\n')
+    process.exitCode = report.status === 'OBSERVATION_ONLY' && report.mergeAuthorized === false ? 0 : 1
+    return
+  }
   const reporting = process.argv.length === 3 && process.argv[2] === '--report'
   if (!reporting && process.argv.length !== 2) {
     process.stdout.write(JSON.stringify(unverified('unexpected_arguments')) + '\n')

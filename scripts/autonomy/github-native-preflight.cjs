@@ -2,7 +2,7 @@
 
 // Read-only GitHub-native evidence preflight. This is NOT an automatic-merge
 // authorizer. Never run privileged code from an untrusted PR checkout.
-const REPOSITORY = 'HamedGithubforwork/QuizForge-AI'
+const REPOSITORY = 'hamed-vasheghani/QuizForge-AI'
 const REPOSITORY_ID = 1307099196
 const OWNER_ID = 148009407
 const TARGET = 'main'
@@ -65,6 +65,12 @@ function runIncludesExactPullRequest(run, { prNumber, headSha, baseSha }) {
     pr.base?.repo?.id === REPOSITORY_ID && pr.base?.ref === TARGET && pr.base?.sha === baseSha)
 }
 
+function gateRunIdFromUrl(url) {
+  const match = typeof url === 'string' && url.match(
+    /^https:\/\/github\.com\/hamed-vasheghani\/QuizForge-AI\/actions\/runs\/([1-9][0-9]*)\/job\/[1-9][0-9]*$/)
+  return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : null
+}
+
 function exactRequiredGate(checks, expected) {
   if (!Number.isInteger(checks?.total_count) || checks.total_count < 1 ||
       checks.total_count > MAX_API_ITEMS || !Array.isArray(checks.check_runs) ||
@@ -72,15 +78,14 @@ function exactRequiredGate(checks, expected) {
   const gates = checks.check_runs.filter(check => check.name === REQUIRED_GATE)
   if (gates.length !== 1) return null
   const gate = gates[0]
-  const urlMatch = typeof gate.details_url === 'string' && gate.details_url.match(
-    /^https:\/\/github\.com\/HamedGithubforwork\/QuizForge-AI\/actions\/runs\/([1-9][0-9]*)\/job\/[1-9][0-9]*$/)
+  const runId = gateRunIdFromUrl(gate.details_url)
   if (gate.app?.id !== GITHUB_ACTIONS_APP_ID || gate.head_sha !== expected.headSha ||
       gate.status !== 'completed' || gate.conclusion !== 'success' ||
-      !Number.isSafeInteger(gate.check_suite?.id) || !urlMatch ||
+      !Number.isSafeInteger(gate.check_suite?.id) || !runId ||
       (expected.checkId !== undefined && gate.id !== expected.checkId) ||
       (expected.checkSuiteId !== undefined && gate.check_suite.id !== expected.checkSuiteId) ||
-      (expected.runId !== undefined && Number(urlMatch[1]) !== expected.runId)) return null
-  return { gate, runId: Number(urlMatch[1]) }
+      (expected.runId !== undefined && runId !== expected.runId)) return null
+  return { gate, runId }
 }
 
 async function readAllCheckRuns(headSha, read) {
@@ -213,7 +218,7 @@ async function inspectGithubNativePreflight(options) {
         finalPr?.base?.ref !== TARGET || finalPr?.base?.repo?.id !== REPOSITORY_ID ||
         finalPr?.head?.repo?.id !== REPOSITORY_ID ||
         finalMain?.commit?.sha !== base || finalMain?.protected !== true ||
-        finalRepo?.id !== REPOSITORY_ID || finalRepo?.owner?.id !== OWNER_ID ||
+        finalRepo?.id !== REPOSITORY_ID || finalRepo?.owner?.id !== OWNER_ID || finalRepo.full_name !== REPOSITORY ||
         finalRepo?.default_branch !== TARGET || finalRepo?.allow_auto_merge !== false ||
         !finalWorkflowUnchanged || checkRuleset(finalRules) ||
         !finalGateResult || !exactCiRun(finalRun, runScope)) {
@@ -230,4 +235,6 @@ async function inspectGithubNativePreflight(options) {
   }
 }
 
-module.exports = { inspectGithubNativePreflight }
+// The authenticated inspector shares the pure gate matcher only. Never pass
+// this public preflight's caller-selected reader or observations to it.
+module.exports = { inspectGithubNativePreflight, exactRequiredGate, gateRunIdFromUrl }

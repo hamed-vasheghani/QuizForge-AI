@@ -138,6 +138,20 @@ function tests(state, spec, candidate) {
   return null
 }
 
+function rejectCandidate(state, problem, terminal = false) {
+  const { task } = selected(state)
+  const work = state.work[task.id]
+  const ref = 'scripts/autonomy/agent-graph.cjs#' + task.id + '-' + state.calls
+  work.failures.push({ problem, ref })
+  if (!terminal && task.attempts < coordinator.MAX_ATTEMPTS) {
+    work.phase = 'diagnose'
+    return
+  }
+  coordinator.blockTask(state.graph, task.id, { blockerCode: 'other', evidenceRef: ref })
+  work.phase = 'blocked'
+  if (!state.graph.selectedTaskId) state.status = 'blocked'
+}
+
 function consume(state, reply) {
   if (!state.graph) {
     state.graph = plan(state.job, reply)
@@ -150,16 +164,7 @@ function consume(state, reply) {
   const { task, spec } = selected(state)
   const work = state.work[task.id]
   const ref = 'scripts/autonomy/agent-graph.cjs#' + task.id + '-' + state.calls
-  function fail(problem, terminal = false) {
-    work.failures.push({ problem, ref })
-    if (!terminal && task.attempts < coordinator.MAX_ATTEMPTS) {
-      work.phase = 'diagnose'
-      return
-    }
-    coordinator.blockTask(state.graph, task.id, { blockerCode: 'other', evidenceRef: ref })
-    work.phase = 'blocked'
-    if (!state.graph.selectedTaskId) state.status = 'blocked'
-  }
+  const fail = (...args) => rejectCandidate(state, ...args)
   switch (work.phase) {
     case 'consult':
       exact(reply, 'advice')
@@ -214,4 +219,4 @@ function consume(state, reply) {
   if (!state.graph.selectedTaskId) state.status = state.graph.status === 'completed' ? 'needs_review' : 'blocked'
 }
 
-module.exports = { unsafeOutput, validateRequest, plan, request, consume }
+module.exports = { unsafeOutput, validateRequest, plan, request, consume, rejectCandidate }

@@ -14,6 +14,15 @@ on:
       - "desktop/test/diagnose-targeted-practice.test.cjs"
       - "desktop/test/diagnose-targeted-practice.integration.cjs"
       - "desktop/test/prepare-targeted-practice-model.test.cjs"
+      - "scripts/autonomy/continuation-worker.cjs"
+      - "scripts/autonomy/continuation-source.cjs"
+      - "scripts/autonomy/isolated-checks.cjs"
+      - "scripts/autonomy/candidate-pr.cjs"
+      - "scripts/autonomy/quizforge-watch@.service"
+      - "scripts/autonomy/test/continuation-worker.test.cjs"
+      - "scripts/autonomy/test/continuation-source.test.cjs"
+      - "scripts/autonomy/test/isolated-checks.test.cjs"
+      - "scripts/autonomy/test/candidate-pr.test.cjs"
       - "scripts/autonomy/agent-runner.cjs"
       - "scripts/autonomy/agent-graph.cjs"
       - "scripts/autonomy/candidate-checks.cjs"
@@ -298,6 +307,13 @@ jobs:
 
       - name: Exercise local runner offline
         run: node --test scripts/autonomy/test/agent-runner.test.cjs scripts/autonomy/test/candidate-checks.test.cjs scripts/autonomy/test/local-agent.test.cjs
+
+      - name: Verify isolated tests and bounded continuation
+        env:
+          QUIZFORGE_ISOLATION_SMOKE: '1'
+        run: |
+          docker pull node@sha256:6868d4695b947ee120bffaa463fecd68cde370d7bfec92955e7c8ac576b4f475
+          node --test scripts/autonomy/test/continuation-worker.test.cjs scripts/autonomy/test/continuation-source.test.cjs scripts/autonomy/test/isolated-checks.test.cjs scripts/autonomy/test/candidate-pr.test.cjs
 
       - name: Run orchestrator regression tests
         run: node --test scripts/autonomy/test/optimization-orchestrator.test.cjs scripts/autonomy/test/automatic-merge-policy.test.cjs scripts/autonomy/test/integration-coordinator.test.cjs scripts/autonomy/test/trusted-integration-verifier.test.cjs scripts/autonomy/test/github-native-preflight.test.cjs scripts/autonomy/test/github-pr-risk-review.test.cjs scripts/autonomy/test/batch-task-queue.test.cjs scripts/autonomy/test/checkpoint-history.test.cjs scripts/autonomy/test/work-checks.test.cjs

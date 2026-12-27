@@ -80,6 +80,9 @@ while IFS= read -r file; do
       playwright=true
       autonomy_tests=true
       ;;
+    scripts/autonomy/continuation-worker.cjs|scripts/autonomy/continuation-source.cjs|scripts/autonomy/isolated-checks.cjs|scripts/autonomy/candidate-pr.cjs|scripts/autonomy/quizforge-watch@.service|scripts/autonomy/test/continuation-worker.test.cjs|scripts/autonomy/test/continuation-source.test.cjs|scripts/autonomy/test/isolated-checks.test.cjs|scripts/autonomy/test/candidate-pr.test.cjs)
+      autonomy_tests=true
+      ;;
     scripts/autonomy/agent-runner.cjs|scripts/autonomy/agent-graph.cjs|scripts/autonomy/candidate-checks.cjs|scripts/autonomy/local-agent.cjs|scripts/autonomy/test/agent-runner.test.cjs|scripts/autonomy/test/candidate-checks.test.cjs|scripts/autonomy/test/local-agent.test.cjs)
       autonomy_tests=true
       ;;

@@ -8,7 +8,7 @@ const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const {
   inspectGithubPrRiskReview, inspectGithubWorkflowRunRiskReview, inspectWorkflowDisposition,
-  classifyRisk, TRUSTED_WORKFLOW_BLOBS,
+  classifyRisk, TRUSTED_WORKFLOW_BLOBS, inspectLowRiskPreflight, digestReviewedFiles,
 } = require('../github-pr-risk-review.cjs')
 const { runTrustedGithubVerifier, reportOutcome } = require('../run-trusted-github-verifier.cjs')
 
@@ -915,4 +915,115 @@ test('malformed and unavailable evidence is unverified; missing options are safe
     const result = await inspectWithRead(read)
     assert.equal(result.status,'UNVERIFIED'); assert.equal(result.mergeAuthorized,false)
   }
+})
+
+const reviewed = [{filename:'docs/feature.md',status:'added',sha:'c'.repeat(40),
+  additions:1,deletions:0,changes:1,patch:'@@ -0,0 +1 @@\n+note'}]
+const pins = {prNumber,headSha:head,baseSha:base,diffSha256:digestReviewedFiles(reviewed),workflowRunId:gateRunId}
+
+function queuedFixture(change = () => {}, files = reviewed) {
+  const data = fixture(files)
+  return async url => {
+    const route = url.slice(repoRoot.length).split('?')[0]
+    const body = await data.read(url)
+    const queue = {type:'merge_queue',parameters:{grouping_strategy:'ALLGREEN',merge_method:'MERGE',
+      check_response_timeout_minutes:30,max_entries_to_build:4,max_entries_to_merge:2,
+      min_entries_to_merge:1,min_entries_to_merge_wait_minutes:0}}
+    if (route === '/rulesets/21886458') body.rules.push(queue)
+    if (route === '/rules/branches/main') body.push({...body[0],...queue})
+    if (route === '/pulls/42') Object.assign(body,{auto_merge:null,additions:1,deletions:0})
+    if (route === '/actions/runs/9812') body.check_suite_id = 123
+    if (route.endsWith('/check-runs')) body.check_runs[0].check_suite = {id:123}
+    change(route,body)
+    return body
+  }
+}
+
+function lowRisk(read, expected = pins, token = testToken) {
+  return inspectWorkflowWithRead(read,gateRunId,token,() => inspectLowRiskPreflight(expected))
+}
+
+test('authenticated queue preflight verifies exact pins but leaves independent reviews and authorization pending', async () => {
+  const read = queuedFixture()
+  const result = await lowRisk(read)
+  assert.equal(result.status,'OBSERVATION_ONLY')
+  assert.equal(result.mergeAuthorized,false)
+  assert.equal(result.mergeQueueEnforced,true)
+  assert.equal(result.requiredGateCheckId,gateCheckId)
+  assert.equal(result.checkSuiteId,123)
+  assert.equal(result.target,'main')
+  assert.deepEqual(result.pendingAssessments,['reviewer','qa','security','applicable_specialists','merge_manager'])
+  for (const [key,value] of Object.entries(pins)) assert.equal(result[key],value)
+  assert.ok(!Object.hasOwn(result,'eligible'))
+  assert.ok(!JSON.stringify(result).includes(testToken))
+  // The original strict verifier continues rejecting unknown extra rules.
+  assert.equal((await inspectWorkflowWithRead(read)).status,'UNVERIFIED')
+  assert.equal((await lowRisk(fixture().read)).reason,'merge_queue_not_enforced')
+  assert.equal((await lowRisk(read,pins,'')).reason,'authentication_context_missing')
+  for (const invalid of [{read},{token:testToken},{eligible:true},{reviewer:{passed:true}}, {prNumber:0}]) {
+    assert.equal((await inspectLowRiskPreflight({...pins,...invalid})).reason,'invalid_input')
+  }
+  for (const mismatch of [{prNumber:11},{headSha:base},{baseSha:head},{diffSha256:'0'.repeat(64)},{workflowRunId:44}]) {
+    assert.equal((await lowRisk(read,{...pins,...mismatch})).status,'UNVERIFIED')
+  }
+})
+
+test('strict queue inspection requires complete live rules, visible settings, exact CI, consistent reviews and stable target', async () => {
+  for (const [endpoint,change] of [
+    ['/rulesets/21886458',r => r.rules.pop()],
+    ['/rulesets/21886458',r => delete r.bypass_actors],
+    ['/rulesets/21886458',r => r.bypass_actors.push({actor_id:7})],
+    ['/rulesets/21886458',r => r.enforcement = 'evaluate'],
+    ['/rules/branches/main',r => r.pop()],
+    ['/rules/branches/main',r => r.at(-1).ruleset_id = 99],
+    ['/rules/branches/main',r => r.at(-1).parameters.grouping_strategy = 'HEADGREEN'],
+    ['/rules/branches/main',r => r.push(r.at(-1))],
+    ['',r => delete r.allow_auto_merge],
+    ['/pulls/42',r => delete r.auto_merge],
+    ['/pulls/42',r => r.auto_merge = {}],
+    ['/pulls/42',r => r.additions++],
+    ['/pulls/42/reviews',r => r[0].state = 'CHANGES_REQUESTED'],
+    ['/pulls/42/files',r => r[0].patch = '@@ -0,0 +1 @@\n+changed'],
+    ['/pulls/42/files',r => r[0].patch = '@@ -0,0 +1 @@'],
+    ['/actions/runs/9812',r => r.check_suite_id++],
+    ['/actions/runs/9812',r => r.id++],
+    ['/actions/runs/9812',r => r.head_repository.id++],
+    ['/actions/runs/9812',r => r.conclusion = 'failure'],
+  ]) {
+    const result = await lowRisk(queuedFixture((route,body) => { if (route === endpoint) change(body) }))
+    assert.equal(result.status,'UNVERIFIED',String(change))
+    assert.equal(result.mergeAuthorized,false)
+  }
+  for (const target of ['/pulls/42','/rules/branches/main']) {
+    let reads = 0
+    const result = await lowRisk(queuedFixture((route,body) => {
+      if (route === target && ++reads === 2) {
+        if (target === '/pulls/42') body.base.ref = 'release'
+        else body.pop()
+      }
+    }))
+    assert.equal(result.reason,'state_changed_during_inspection')
+  }
+  for (const filename of ['AGENTS.md','backend/server.py','desktop/src/unknown.js']) {
+    const files = [{...reviewed[0],filename}]
+    const result = await lowRisk(queuedFixture(undefined,files),{...pins,diffSha256:digestReviewedFiles(files)})
+    assert.equal(result.reason,'candidate_not_low_risk')
+  }
+})
+
+test('Merge Manager CLI hashes the reviewed files offline and rejects a different checkout', () => {
+  const cli = path.resolve(__dirname,'../run-trusted-github-verifier.cjs')
+  const { spawnSync } = require('node:child_process')
+  const run = (args,input = '') => spawnSync(process.execPath,[cli,...args],{
+    encoding:'utf8',input,env:{PATH:process.env.PATH,SystemRoot:process.env.SystemRoot},
+  })
+  const hash = run(['--digest-files'],JSON.stringify(reviewed))
+  assert.equal(hash.status,0)
+  assert.equal(hash.stdout.trim(),pins.diffSha256)
+  for (const files of [[],[...reviewed,...reviewed],[{...reviewed[0],patch:null}]]) {
+    assert.equal(run(['--digest-files'],JSON.stringify(files)).status,1)
+  }
+  const wrong = run(['--low-risk',String(prNumber),head,base,pins.diffSha256,String(gateRunId)])
+  assert.equal(wrong.status,1)
+  assert.equal(JSON.parse(wrong.stdout).reason,'trusted_checkout_sha_mismatch')
 })

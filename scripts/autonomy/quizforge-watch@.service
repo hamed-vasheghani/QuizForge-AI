@@ -1,0 +1,29 @@
+# Optional user unit. Install only in a dedicated, unprivileged worker account.
+# Put a trusted read-only checkout at ~/.local/share/quizforge/<40-char-sha>.
+# From that root: node scripts/autonomy/agent-runner.cjs prepare NAME BATCH.json
+# Replace REPLACE_WITH_COMMIT_SHA in WorkingDirectory below
+# with the same pinned SHA before enabling quizforge-watch@NAME.
+[Unit]
+Description=Resume a bounded QuizForge watch (%i)
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/quizforge/REPLACE_WITH_COMMIT_SHA
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node scripts/autonomy/agent-runner.cjs resume %i
+Restart=on-failure
+RestartSec=60
+RuntimeMaxSec=24h
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.quizforge-runs
+PrivateTmp=true
+UnsetEnvironment=NODE_OPTIONS NODE_PATH GH_TOKEN GITHUB_TOKEN QUIZFORGE_GITHUB_READ_TOKEN QUIZFORGE_PR_TOKEN
+StandardOutput=null
+
+[Install]
+WantedBy=default.target
