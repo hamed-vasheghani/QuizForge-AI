@@ -80,6 +80,9 @@ while IFS= read -r file; do
       playwright=true
       autonomy_tests=true
       ;;
+    scripts/autonomy/agent-runner.cjs|scripts/autonomy/agent-graph.cjs|scripts/autonomy/candidate-checks.cjs|scripts/autonomy/local-agent.cjs|scripts/autonomy/test/agent-runner.test.cjs|scripts/autonomy/test/candidate-checks.test.cjs|scripts/autonomy/test/local-agent.test.cjs)
+      autonomy_tests=true
+      ;;
     desktop/scripts/diagnose-targeted-practice.cjs|desktop/scripts/prepare-targeted-practice-model.cjs|desktop/test/diagnose-targeted-practice.test.cjs|desktop/test/diagnose-targeted-practice.integration.cjs|desktop/test/prepare-targeted-practice-model.test.cjs)
       desktop_diagnostic=true
       ;;

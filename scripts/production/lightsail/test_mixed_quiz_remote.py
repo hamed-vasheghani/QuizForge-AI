@@ -54,7 +54,7 @@ def original():
         "ports": ["127.0.0.1:8000:8000"],
         "volumes": ["/etc/quizforge/db-ca.pem:/run/quizforge/db-ca.pem:ro",
                     "/var/lib/quizforge/pdf-jobs:/var/lib/quizforge/pdf-jobs",
-                    f"{remote.PREVIOUS_DIR}/quiz_service.py:/app/quiz_service.py:ro"],
+                    *[f"{remote.TARGETED_DIR}/{name}:/app/{name}:ro" for name in SOURCES]],
         "depends_on": {"db": {"condition": "service_healthy"}, "redis": {"condition": "service_healthy"}},
         "healthcheck": {"test": ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',8000),2).close()"],
                         "interval": "30s", "timeout": "5s", "retries": 3},
@@ -91,23 +91,24 @@ def store_for(before):
 
 
 class ConfigurationTests(unittest.TestCase):
-    def test_only_three_read_only_api_modules_replace_prior_quiz_bind(self):
+    def test_only_three_read_only_api_modules_replace_targeted_binds(self):
         raw = before_bytes()
         actual = json.loads(remote.patched_compose(raw))
         expected = original()
-        self.assertEqual(expected["services"]["api"]["volumes"][-1], remote.previous_bind())
-        self.assertNotIn(remote.previous_bind(), remote.patched_binds())
-        expected["services"]["api"]["volumes"][-1:] = [
+        self.assertEqual(expected["services"]["api"]["volumes"][-3:], remote.module_binds(remote.TARGETED_DIR))
+        expected["services"]["api"]["volumes"][-3:] = [
             f"{remote.PATCH_DIR}/{name}:/app/{name}:ro" for name in SOURCES
         ]
         self.assertEqual(actual, expected)
         self.assertEqual(json.loads(raw), original())
         self.assertEqual(tuple(SOURCES), remote.MODULES)
         self.assertEqual(tuple(SOURCES), tuple(remote.PATCH_SHAS))
+        self.assertEqual({name for name in SOURCES if remote.PATCH_SHAS[name] != remote.ORIGINAL_SHAS[name]},
+                         {"quiz_service.py"})
         self.assertEqual(remote.compose_contract(remote.patched_compose(raw), True), expected)
         for index in range(3):
             drift = json.loads(remote.patched_compose(raw))
-            drift["services"]["api"]["volumes"][-1-index] = remote.patched_binds()[-1-index][:-2] + "rw"
+            drift["services"]["api"]["volumes"][-1-index] = remote.module_binds(remote.PATCH_DIR)[-1-index][:-2] + "rw"
             with self.assertRaises(remote.host.Refused):
                 remote.compose_contract(json.dumps(drift).encode(), True)
 
@@ -115,13 +116,14 @@ class ConfigurationTests(unittest.TestCase):
         for change in (
             lambda value: value["services"]["api"].update(image=GUARD_REF),
             lambda value: value["services"]["guard"].update(volumes=remote.GUARD_VOLUMES[:1]),
-            lambda value: value["services"]["api"]["volumes"].append(remote.patched_binds()[0]),
+            lambda value: value["services"]["api"]["volumes"].append(remote.module_binds(remote.PATCH_DIR)[0]),
             lambda value: value["services"]["api"]["volumes"].pop(),
             lambda value: value["services"]["api"]["volumes"].append(remote.previous_bind()),
             lambda value: value["services"]["identity"].update(volumes=[remote.previous_bind()]),
             lambda value: value["services"]["identity"].update(volumes=[remote.mixed_bind()]),
             lambda value: value["services"]["api"]["volumes"].__setitem__(-1, remote.mixed_bind()),
-            lambda value: value["services"]["identity"].update(volumes=[remote.patched_binds()[0]]),
+            lambda value: value["services"]["identity"].update(volumes=remote.module_binds(remote.PATCH_DIR)),
+            lambda value: value["services"]["identity"].update(volumes=remote.module_binds(remote.TARGETED_DIR)),
             lambda value: value["services"]["api"].update(command=["python", "bad.py"]),
         ):
             value = original()
@@ -221,8 +223,9 @@ class ConfigurationTests(unittest.TestCase):
                     self.assertIn(name, probe)
                 self.assertIn("question_count=15", probe)
                 self.assertIn("question_count=5", probe)
-                self.assertEqual(remote.TARGETED_CHECK in probe, patched)
-                self.assertTrue(probe.startswith(f"targeted = {patched!r}\n"))
+                self.assertIn(remote.TARGETED_CHECK, probe)
+                self.assertEqual(remote.PERIOD_CHECK in probe, patched)
+                self.assertTrue(probe.startswith(f"periods = {patched!r}\n"))
 
     def test_targeted_probe_exercises_linkage_cache_and_grading(self):
         def key(**request):
@@ -273,32 +276,45 @@ class FileTests(unittest.TestCase):
         second = b"synthetic reviewed #727 source"
         owner = (os.getuid(), os.getgid())
 
-        def old_store(path, source, raw, after):
+        def old_store(path, sources, raw, after):
             path.mkdir(mode=0o700)
-            metadata = {"schema": 1, "release": remote.RELEASE, "patch_sha256": remote.digest(source),
+            hashes = {name: remote.digest(source) for name, source in sources.items()}
+            single = len(hashes) == 1
+            metadata = {"schema": 1 if single else 2, "release": remote.RELEASE,
+                        "patch_sha256": hashes["quiz_service.py"] if single else hashes,
                         "before_sha256": remote.digest(raw), "after_sha256": remote.digest(after),
                         "owner": list(owner), "mode": 0o600}
-            remote.write_new(path / "quiz_service.py", source, 0o444)
+            for name, source in sources.items():
+                remote.write_new(path / name, source, 0o444)
             remote.write_new(path / "compose.before.json", raw, 0o600)
             remote.write_new(path / "manifest.json", (json.dumps(metadata) + "\n").encode(), 0o600)
 
         with tempfile.TemporaryDirectory() as directory:
             mixed_dir = Path(directory) / "mixed"
             old = Path(directory) / "previous"
-            originals = {**remote.ORIGINAL_SHAS, "quiz_service.py": remote.digest(second)}
-            with patch.multiple(remote, MIXED_DIR=mixed_dir, PREVIOUS_DIR=old, PATCH_DIR=Path(directory) / "patch",
-                                ROOT_OWNER=owner, MIXED_SHA=remote.digest(first), ORIGINAL_SHAS=originals,
+            targeted_dir = Path(directory) / "targeted"
+            targeted = {name: source.encode() for name, source in SOURCES.items()}
+            targeted["quiz_service.py"] = b"synthetic reviewed #729 source"
+            originals = {name: remote.digest(source) for name, source in targeted.items()}
+            with patch.multiple(remote, MIXED_DIR=mixed_dir, PREVIOUS_DIR=old, TARGETED_DIR=targeted_dir,
+                                PATCH_DIR=Path(directory) / "patch", ROOT_OWNER=owner, MIXED_SHA=remote.digest(first),
+                                PRACTICE_SHA=remote.digest(second), ORIGINAL_SHAS=originals,
                                 PATCH_SHAS=PAYLOAD_SHAS):
                 before = before_state(owner)
                 unbound = original()
-                unbound["services"]["api"]["volumes"].pop()
+                volumes = unbound["services"]["api"]["volumes"]
+                del volumes[-3:]
                 raw = (json.dumps(unbound, indent=4) + "\n").encode()
-                unbound["services"]["api"]["volumes"].append(f"{mixed_dir}/quiz_service.py:/app/quiz_service.py:ro")
+                volumes.append(f"{mixed_dir}/quiz_service.py:/app/quiz_service.py:ro")
                 mixed = (json.dumps(unbound, indent=2) + "\n").encode()
-                old_store(mixed_dir, first, raw, mixed)
-                old_store(old, second, mixed, before.data)
+                volumes[-1] = f"{old}/quiz_service.py:/app/quiz_service.py:ro"
+                practice = (json.dumps(unbound, indent=2) + "\n").encode()
+                old_store(mixed_dir, {"quiz_service.py": first}, raw, mixed)
+                old_store(old, {"quiz_service.py": second}, mixed, practice)
+                old_store(targeted_dir, targeted, practice, before.data)
                 self.assertEqual(remote.mixed_compose(raw), mixed)
-                self.assertEqual(remote.previous_compose(mixed), before.data)
+                self.assertEqual(remote.previous_compose(mixed), practice)
+                self.assertEqual(remote.targeted_compose(practice), before.data)
                 with patch.object(remote, "compose_state", return_value=before):
                     yield before, remote.read_previous()
 
@@ -307,7 +323,7 @@ class FileTests(unittest.TestCase):
             patch_dir = remote.PATCH_DIR
             store = remote.create_store(before, PAYLOAD, previous)
             self.assertEqual(store.before, before.data)
-            self.assertEqual(store.before, previous.practice.after)
+            self.assertEqual(store.before, previous.targeted.after)
             self.assertEqual(store.after, remote.patched_compose(before.data))
             self.assertEqual(remote.read_store(), store)
             self.assertEqual(remote.read_previous(), previous)
@@ -365,11 +381,48 @@ class FileTests(unittest.TestCase):
             metadata = json.loads(manifest.read_bytes())
             metadata["before_sha256"] = remote.digest(mismatched)
             manifest.write_bytes((json.dumps(metadata) + "\n").encode())
-            self.assertEqual(remote.previous_compose(mismatched), before.data)
+            self.assertEqual(remote.previous_compose(mismatched), previous.practice.after)
             with self.assertRaises(remote.host.Refused):
                 remote.read_previous()
 
-    def test_drift_in_any_targeted_module_rejected_after_apply(self):
+    def test_targeted_predecessor_must_link_to_practice_store(self):
+        with self.predecessor() as (before, previous):
+            backup = remote.TARGETED_DIR / "compose.before.json"
+            manifest = remote.TARGETED_DIR / "manifest.json"
+            mismatched = backup.read_bytes() + b" "
+            backup.write_bytes(mismatched)
+            metadata = json.loads(manifest.read_bytes())
+            metadata["before_sha256"] = remote.digest(mismatched)
+            manifest.write_bytes((json.dumps(metadata) + "\n").encode())
+            self.assertEqual(remote.targeted_compose(mismatched), before.data)
+            with self.assertRaises(remote.host.Refused):
+                remote.read_previous()
+            with self.assertRaises(remote.host.Refused):
+                remote.create_store(before, PAYLOAD, previous)
+
+    def test_earlier_compose_cannot_skip_the_live_targeted_release(self):
+        with self.predecessor() as (before, previous):
+            for data in (previous.mixed.before, previous.mixed.after, previous.practice.after):
+                stale = remote.FileState(before.inode, before.owner, before.mode, data)
+                with self.assertRaises(remote.host.Refused):
+                    remote.state_mode(stale, None)
+                with self.assertRaises(remote.host.Refused):
+                    remote.create_store(stale, PAYLOAD, previous)
+                self.assertFalse(remote.PATCH_DIR.exists())
+
+    def test_targeted_source_and_backup_must_stay_intact_for_rollback(self):
+        for name in (*SOURCES, "manifest.json", "compose.before.json"):
+            with self.subTest(name=name), self.predecessor() as (before, previous):
+                store = remote.create_store(before, PAYLOAD, previous)
+                file = remote.TARGETED_DIR / name
+                temp = file.with_name("replacement")
+                remote.write_new(temp, file.read_bytes() + b" ", file.stat().st_mode & 0o777)
+                temp.replace(file)
+                self.assertEqual(remote.read_store(), store)
+                with self.assertRaises(remote.host.Refused):
+                    remote.read_previous()
+
+    def test_drift_in_any_period_module_rejected_after_apply(self):
         for name in SOURCES:
             with self.subTest(name=name), self.predecessor() as (before, previous):
                 remote.create_store(before, PAYLOAD, previous)
@@ -447,7 +500,7 @@ class FileTests(unittest.TestCase):
                     self.assertEqual(recreate.call_count, restarts)
                     self.assertEqual(remote.preflight().patched, active)
                     self.assertEqual(remote.read_previous(), previous)
-                    expected = remote.patched_compose(before.data) if active else previous.practice.after
+                    expected = remote.patched_compose(before.data) if active else previous.targeted.after
                     self.assertEqual(compose.read_bytes(), expected)
 
     def test_atomic_compose_replace_preserves_ownership_mode_and_refuses_stale_file(self):

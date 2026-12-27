@@ -13,6 +13,7 @@ const workflowPath = path.join(repositoryRoot, '.github/workflows/ci.yml')
 const classifierPath = path.join(repositoryRoot, 'scripts/ci/classify-changed-files.sh')
 const mergeGroupValidatorPath = path.join(repositoryRoot, 'scripts/ci/validate-merge-group-commits.sh')
 const requiredGateName = 'Required PR gate'
+const periodFixCandidate = 'cd1407b3809bcd2062194853e6b96f04a2525105'
 
 test('every tracked workflow matches the independently reviewed inventory', () => {
   const { TRUSTED_WORKFLOW_BLOBS } = require('../autonomy/github-pr-risk-review.cjs')
@@ -41,7 +42,7 @@ for (const [workflow, job, confirmation] of [
   ['lightsail-app-stage', 'stage'],
   ['lightsail-backup-timer-activation', 'activate'],
   ['lightsail-database-migrations', 'migrate'],
-  ['lightsail-frontend-hotfix', 'deploy', 'deploy-function-grading'],
+  ['lightsail-frontend-hotfix', 'deploy', 'deploy-period-grading'],
   ['lightsail-manual-control', 'control'],
   ['lightsail-mixed-quiz', 'operate'],
   ['lightsail-openai-key-rotation', 'rotate', 'rotate-production-openai-key'],
@@ -89,10 +90,11 @@ for (const [workflow, job, confirmation] of [
       assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
       const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
       assert.ok(beforeAws.length < section.length)
-      assert.match(beforeAws, /^          ref: d1cce212d68843cce800df18ee7a3efe14e9af64$/m)
+      assert.deepEqual(beforeAws.match(/^          ref: .+$/gm), ['          ref: ' + periodFixCandidate])
+      assert.ok(beforeAws.includes('test "$(git -C reviewed-app rev-parse HEAD)" = "' + periodFixCandidate + '"'))
       assert.match(beforeAws, /from scripts\.production\.lightsail\.mixed_quiz import reviewed_request; reviewed_request\(\)/)
       const modes = ['inspect', 'apply', 'rollback'].map(mode =>
-        `(inputs.mode == '${mode}' && inputs.confirmation == '${mode}-targeted-practice')`)
+        `(inputs.mode == '${mode}' && inputs.confirmation == '${mode}-concept-periods')`)
       expected.push('(' + modes.join(' || ') + ')')
     }
     if (confirmation) {
@@ -113,7 +115,7 @@ for (const [workflow, job, confirmation] of [
         assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
         const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
         assert.ok(beforeAws.length < section.length)
-        const candidate = '783391c4bf1d463967aff581fc9f3af91160f335'
+        const candidate = periodFixCandidate
         for (const jobSource of [header, beforeAws]) {
           assert.deepEqual(jobSource.match(/^          ref: .+$/gm), ['          ref: ' + candidate])
           assert.match(jobSource, /^          sparse-checkout: frontend\n          path: application-candidate\n          persist-credentials: false$/m)
@@ -409,6 +411,13 @@ test('integration coordinator source and tests trigger autonomy verification', (
     'scripts/autonomy/test/integration-coordinator.test.cjs',
     'scripts/autonomy/trusted-integration-verifier.cjs',
     'scripts/autonomy/test/trusted-integration-verifier.test.cjs',
+    'scripts/autonomy/agent-runner.cjs',
+    'scripts/autonomy/agent-graph.cjs',
+    'scripts/autonomy/candidate-checks.cjs',
+    'scripts/autonomy/local-agent.cjs',
+    'scripts/autonomy/test/agent-runner.test.cjs',
+    'scripts/autonomy/test/candidate-checks.test.cjs',
+    'scripts/autonomy/test/local-agent.test.cjs',
     'scripts/autonomy/checkpoint-history-store.cjs',
     'scripts/autonomy/test/checkpoint-history.test.cjs',
     'scripts/autonomy/github-pr-risk-review.cjs',
@@ -448,6 +457,7 @@ test('integration coordinator source and tests trigger autonomy verification', (
   assert.match(autonomyJob, /node --test .*scripts\/autonomy\/test\/work-checks\.test\.cjs/)
   assert.match(autonomyJob, /node --test scripts\/autonomy\/test\/optimization-orchestrator\.test\.cjs scripts\/autonomy\/test\/automatic-merge-policy\.test\.cjs scripts\/autonomy\/test\/integration-coordinator\.test\.cjs scripts\/autonomy\/test\/trusted-integration-verifier\.test\.cjs scripts\/autonomy\/test\/github-native-preflight\.test\.cjs scripts\/autonomy\/test\/github-pr-risk-review\.test\.cjs scripts\/autonomy\/test\/batch-task-queue\.test\.cjs scripts\/autonomy\/test\/checkpoint-history\.test\.cjs/,
     'autonomy CI must execute policy, coordinator, and verifier regression suites when classified relevant')
+  assert.ok(autonomyJob.includes('node --test scripts/autonomy/test/agent-runner.test.cjs scripts/autonomy/test/candidate-checks.test.cjs scripts/autonomy/test/local-agent.test.cjs'))
 })
 
 test('Local Qwen diagnostic dispatch requires and records exact tool and application revisions before downloads', () => {

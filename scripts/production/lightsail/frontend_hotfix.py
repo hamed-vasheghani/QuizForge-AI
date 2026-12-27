@@ -46,6 +46,29 @@ REGION = "ca-central-1"
 RESULT = Path("lightsail-frontend-hotfix-results/summary.json")
 TREE_RE = re.compile(r"^[a-f0-9]{64}$")
 
+# Run the identical, isolated check on the synthetic build and on the
+# verified release tree. The returned grading chunk is checked over HTTPS.
+ASSET_CHECK = r"""import re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+# Markers must be present in production JavaScript served under /assets,
+# never in tests, sourcemaps, a stray text file, or the HTML shell.
+required = {b"Sign in or create an account.", b"Sign in with email", b"Already registered? Sign in",
+            b"/^([a-z]{4,}?)(s|ing|ion)$/"}
+grading = (b"protection of the body", rb"/[a-zA-Z]{3}\.$/")
+asset = None
+for path in sorted((root / "assets").glob("*.js")):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.js", path.name) or path.stat().st_size > 8*1024*1024:
+        continue
+    code = path.read_bytes()
+    required = {marker for marker in required if marker not in code}
+    if all(marker in code for marker in grading):
+        asset = path.name
+if required or not asset:
+    raise ValueError("Production authentication or period-grading code missing")
+print(asset)
+"""
+
 REMOTE_APPLY = r"""set -euo pipefail
 archive="$1"
 expected="$2"
@@ -309,8 +332,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT HUP TERM
 
-asset="$(python3 - "$archive" "$stage" "$expected" <<'PY'
-import hashlib, re
+python3 - "$archive" "$stage" "$expected" <<'PY'
+import hashlib
 from pathlib import Path, PurePosixPath
 import sys, tarfile
 
@@ -340,23 +363,10 @@ for path in sorted(p for p in root.rglob("*") if p.is_file()):
 if h.hexdigest()!=expected:
     raise ValueError("frontend tree digest mismatch")
 
-# Markers must be present in production JavaScript served under /assets,
-# never in tests, sourcemaps, a stray text file, or the HTML shell.
-required = {b"Sign in or create an account.", b"Sign in with email", b"Already registered? Sign in",
-            b"/^([a-z]{4,}?)(s|ing|ion)$/"}
-grading = b"protection of the body"
-asset = None
-for path in sorted((root / "assets").glob("*.js")):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.js", path.name) or path.stat().st_size > 8*1024*1024:
-        continue
-    code = path.read_bytes()
-    required = {marker for marker in required if marker not in code}
-    if grading in code:
-        asset = path.name
-if required or not asset:
-    raise ValueError("Production authentication or function-grading code missing")
-print(asset)
 PY
+
+asset="$(python3 - "$stage" <<'PY'
+""" + ASSET_CHECK + r"""PY
 )"
 
 chown -R root:root "$stage"
@@ -411,7 +421,7 @@ def require_frontend_dispatch() -> None:
     if (os.environ.get("GITHUB_ACTOR_ID") != "148009407"
             or os.environ.get("GITHUB_ACTOR") != "hamed-vasheghani"
             or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "hamed-vasheghani"
-            or os.environ.get("FRONTEND_GRADING_CONFIRMATION") != "deploy-function-grading"):
+            or os.environ.get("FRONTEND_GRADING_CONFIRMATION") != "deploy-period-grading"):
         raise ValueError("Owner dispatch and explicit frontend confirmation required")
 
 

@@ -33,8 +33,8 @@ class ControllerTests(unittest.TestCase):
             "GITHUB_ACTOR_ID": "148009407",
             "GITHUB_ACTOR": "hamed-vasheghani",
             "GITHUB_TRIGGERING_ACTOR": "hamed-vasheghani",
-            "TARGETED_PRACTICE_MODE": "inspect",
-            "TARGETED_PRACTICE_CONFIRMATION": "inspect-targeted-practice",
+            "CONCEPT_PERIODS_MODE": "inspect",
+            "CONCEPT_PERIODS_CONFIRMATION": "inspect-concept-periods",
             "LIGHTSAIL_ADMIN_IPV4_CIDR": self.ADMIN,
             "AWS_SESSION_TOKEN": "synthetic-cloud-session",
         }, clear=True))
@@ -73,7 +73,7 @@ class ControllerTests(unittest.TestCase):
     def test_accepted_modes_require_exact_confirmation(self):
         for mode in ("inspect", "apply", "rollback"):
             with self.subTest(mode=mode), patch.dict(os.environ, {
-                "TARGETED_PRACTICE_MODE": mode, "TARGETED_PRACTICE_CONFIRMATION": f"{mode}-targeted-practice",
+                "CONCEPT_PERIODS_MODE": mode, "CONCEPT_PERIODS_CONFIRMATION": f"{mode}-concept-periods",
             }):
                 self.assertEqual(controller.reviewed_request(), (mode, self.payload))
         self.sdk.client.assert_not_called()
@@ -83,13 +83,14 @@ class ControllerTests(unittest.TestCase):
                             ("GITHUB_REPOSITORY_ID", "123"), ("GITHUB_REPOSITORY", "other/QuizForge-AI"),
                             ("GITHUB_ACTOR_ID", "123"), ("GITHUB_ACTOR", "other"),
                             ("GITHUB_TRIGGERING_ACTOR", "other"),
-                            ("GITHUB_EVENT_NAME", "pull_request"), ("TARGETED_PRACTICE_MODE", "apply"),
-                            ("TARGETED_PRACTICE_CONFIRMATION", "inspect-mixed-quiz"),
-                            ("TARGETED_PRACTICE_CONFIRMATION", "inspect-weak-practice"),
-                            ("TARGETED_PRACTICE_CONFIRMATION", "apply-targeted-practice")):
+                            ("GITHUB_EVENT_NAME", "pull_request"), ("CONCEPT_PERIODS_MODE", "apply"),
+                            ("CONCEPT_PERIODS_CONFIRMATION", "inspect-mixed-quiz"),
+                            ("CONCEPT_PERIODS_CONFIRMATION", "inspect-weak-practice"),
+                            ("CONCEPT_PERIODS_CONFIRMATION", "inspect-targeted-practice"),
+                            ("CONCEPT_PERIODS_CONFIRMATION", "apply-concept-periods")):
             with self.subTest(name=name), patch.dict(os.environ, {name: value}):
                 self.assertEqual(controller.main(), 1)
-        with patch.dict(os.environ, {"TARGETED_PRACTICE_MODE": "other", "TARGETED_PRACTICE_CONFIRMATION": "other-targeted-practice"}):
+        with patch.dict(os.environ, {"CONCEPT_PERIODS_MODE": "other", "CONCEPT_PERIODS_CONFIRMATION": "other-concept-periods"}):
             self.assertEqual(controller.main(), 1)
         self.sdk.client.assert_not_called()
         self.ssh.assert_not_called()
@@ -241,12 +242,12 @@ class WorkflowTests(unittest.TestCase):
                      "github.repository == 'hamed-vasheghani/QuizForge-AI'", "github.repository_id == '1307099196'",
                      "github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'",
                      "github.run_attempt == 1", "group: quizforge-permanent-existing-release-promotion",
-                     "ref: d1cce212d68843cce800df18ee7a3efe14e9af64", "sparse-checkout: |",
+                     "ref: cd1407b3809bcd2062194853e6b96f04a2525105", "sparse-checkout: |",
                      "/backend/quiz_service.py", "/backend/cache_identity.py", "/backend/answer_review.py"):
             self.assertIn(line, operation)
         condition = operation.split("    if: >-\n")[1].split("\n    runs-on:")[0]
         for mode in controller.MODES:
-            self.assertIn(f"inputs.mode == '{mode}' && inputs.confirmation == '{mode}-targeted-practice'", condition)
+            self.assertIn(f"inputs.mode == '{mode}' && inputs.confirmation == '{mode}-concept-periods'", condition)
         self.assertLess(operation.index("reviewed_request()"), operation.index("configure-aws-credentials"))
         policy = json.loads(operation.split("inline-session-policy: >-")[1].split("\n      - name:")[0])
         self.assertEqual(len(policy["Statement"]), 1)

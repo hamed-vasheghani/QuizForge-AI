@@ -1,4 +1,4 @@
-name: Lightsail function grading
+name: Lightsail period grading
 
 on:
   pull_request:
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       confirmation:
-        description: Type deploy-function-grading to update only the production frontend
+        description: Type deploy-period-grading to update only the production frontend
         required: true
         type: string
 
@@ -26,7 +26,7 @@ permissions:
 # The probe and the frontend runner both require exclusive use of temporary
 # port 22 access. PR builds use their own group and cannot defer a live probe.
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'hamed-vasheghani' && inputs.confirmation == 'deploy-function-grading' && 'quizforge-lightsail-ssh-host-trust-probe' || format('frontend-check-{0}', github.run_id) }}
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == 'hamed-vasheghani' && inputs.confirmation == 'deploy-period-grading' && 'quizforge-lightsail-ssh-host-trust-probe' || format('frontend-check-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -46,7 +46,7 @@ jobs:
           python -m unittest scripts.production.lightsail.test_frontend_hotfix -v
       - uses: actions/checkout@v7
         with:
-          ref: 783391c4bf1d463967aff581fc9f3af91160f335
+          ref: cd1407b3809bcd2062194853e6b96f04a2525105
           sparse-checkout: frontend
           path: application-candidate
           persist-credentials: false
@@ -55,6 +55,7 @@ jobs:
           node-version: "22"
       - name: Rehearse the pinned Cognito build with synthetic settings
         run: |
+          test "$(git -C application-candidate rev-parse HEAD)" = "cd1407b3809bcd2062194853e6b96f04a2525105"
           python - <<'PY'
           import json, os
           from pathlib import Path
@@ -68,14 +69,11 @@ jobs:
           PY
           python scripts/production/build.py "$RUNNER_TEMP/synthetic.json" application-candidate/frontend "$RUNNER_TEMP/rehearsal"
           python - <<'PY'
-          import os
+          import os, subprocess, sys
           from pathlib import Path
-          assets = Path(os.environ["RUNNER_TEMP"]) / "rehearsal/dist/assets"
-          markers = [b"Sign in or create an account.", b"Sign in with email", b"Already registered? Sign in",
-                     b"/^([a-z]{4,}?)(s|ing|ion)$/", b"protection of the body"]
-          code = [path.read_bytes() for path in assets.glob("*.js")]
-          if not all(any(marker in chunk for chunk in code) for marker in markers):
-              raise RuntimeError("Built frontend lacks required sign-in or grading code")
+          from scripts.production.lightsail.frontend_hotfix import ASSET_CHECK
+          root = Path(os.environ["RUNNER_TEMP"]) / "rehearsal/dist"
+          subprocess.run([sys.executable, "-I", "-c", ASSET_CHECK, str(root)], check=True)
           PY
 
   deploy:
@@ -88,7 +86,7 @@ jobs:
       github.run_attempt == 1 &&
       github.actor == 'hamed-vasheghani' &&
       github.triggering_actor == 'hamed-vasheghani' &&
-      inputs.confirmation == 'deploy-function-grading'
+      inputs.confirmation == 'deploy-period-grading'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -112,13 +110,13 @@ jobs:
           node-version: "22"
       - uses: actions/checkout@v7
         with:
-          ref: 783391c4bf1d463967aff581fc9f3af91160f335
+          ref: cd1407b3809bcd2062194853e6b96f04a2525105
           sparse-checkout: frontend
           path: application-candidate
           persist-credentials: false
       - name: Verify approved dispatch and grading source before AWS
         run: |
-          test "$(git -C application-candidate rev-parse HEAD)" = "783391c4bf1d463967aff581fc9f3af91160f335"
+          test "$(git -C application-candidate rev-parse HEAD)" = "cd1407b3809bcd2062194853e6b96f04a2525105"
           python -c 'from scripts.production.lightsail.frontend_hotfix import require_frontend_dispatch; require_frontend_dispatch()'
       - name: Install locked AWS SDK dependencies
         run: python -m pip install --require-hashes -r scripts/production/requirements.lock

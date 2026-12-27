@@ -1,4 +1,4 @@
-"""Manual controller for the reviewed targeted practice modules on Lightsail.
+"""Manual controller for the reviewed quiz generation modules on Lightsail.
 
 The only bytes sent to the remote transaction on stdin are the pinned Python
 modules. Existing provider credentials stay on the host throughout.
@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE_DIR = HERE.parents[2] / "reviewed-app/backend"
 MODES = ("inspect", "apply", "rollback")
 FAILURES = {
-    PREFLIGHT: "Preflight refused the targeted practice operation. Inspect the host before retrying.",
+    PREFLIGHT: "Preflight refused the concept periods operation. Inspect the host before retrying.",
     remote.RELEASE_REFUSED: "Preflight refused the release, Compose configuration or service identities.",
     remote.STORAGE_REFUSED: "Preflight refused the backup or file mount configuration.",
     remote.PROTECTED_REFUSED: "Preflight refused the protected files, pricing or environment configuration.",
@@ -51,8 +51,8 @@ def confirmed_mode() -> str:
             or os.environ.get("GITHUB_ACTOR") != "hamed-vasheghani"
             or os.environ.get("GITHUB_TRIGGERING_ACTOR") != "hamed-vasheghani"):
         raise ValueError("Owner dispatch required")
-    mode = os.environ.get("TARGETED_PRACTICE_MODE")
-    if mode not in MODES or os.environ.get("TARGETED_PRACTICE_CONFIRMATION") != f"{mode}-targeted-practice":
+    mode = os.environ.get("CONCEPT_PERIODS_MODE")
+    if mode not in MODES or os.environ.get("CONCEPT_PERIODS_CONFIRMATION") != f"{mode}-concept-periods":
         raise ValueError("Explicit mode-specific confirmation required")
     return mode
 
@@ -164,7 +164,7 @@ def operate(mode: str, payload: bytes) -> bool:
     if outcome:
         print(FAILURES.get(outcome, FAILURES[UNCERTAIN]))
     else:
-        print(f"Remote targeted practice {mode} verified.")
+        print(f"Remote concept periods {mode} verified.")
     return outcome == 0 and restored
 
 
