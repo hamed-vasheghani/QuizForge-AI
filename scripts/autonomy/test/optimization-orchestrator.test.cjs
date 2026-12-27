@@ -1906,27 +1906,40 @@ test('autonomy bridge records blocker fallback without a global stop instruction
     /Preserve the task and its evidence as blocked\.[\s\S]*Immediately select the highest-value independent actionable backlog task\.[\s\S]*distinct new evidence/i)
 })
 
-test('pull_request_target bridge stays metadata-only and does not check out PR code', async () => {
+test('autonomy bridge handles protected pushes and scoped workflow metadata without checking out code', async () => {
   const workflowPath = path.resolve(__dirname, '../../../.github/workflows/quizforge-autonomy-bridge.yml')
-  const workflow = await fs.readFile(workflowPath, 'utf8')
-  const mergedJob = workflow.split('  queue-merged-pr:')[1]?.split('  queue-repeat-failure:')[0]
-
-  assert.ok(mergedJob)
-  assert.match(mergedJob, /github\.event\.pull_request\.(?:number|title|base\.ref|merge_commit_sha)/)
-  assert.doesNotMatch(mergedJob, /actions\/checkout|checkout@/i)
+  const workflow = (await fs.readFile(workflowPath, 'utf8')).replace(/\r\n/g, '\n')
+  const header = workflow.split('permissions:')[0]
+  assert.deepEqual([...header.matchAll(/^  ([\w-]+):/gm)].map(m => m[1]), ['push', 'workflow_run'])
+  assert.match(header, /  push:\n    branches:(?: \[main\]|\n      - main)\n  workflow_run:/)
+  assert.deepEqual([...header.split('  workflow_run:')[1].matchAll(/^      - (.+)$/gm)].map(m => m[1]),
+    ['CI', 'Mutation testing', 'Desktop preview', 'Security checks', 'QuizForge production merge signal', 'completed'])
+  assert.doesNotMatch(workflow, /pull_request_target|checkout@|\buses:|\bsecrets\.|git (?:fetch|clone|checkout)/i)
+  const [merged, failure] = workflow.split('  queue-merged-pr:\n')[1].split('  queue-repeat-failure:\n')
+  assert.match(merged, /github\.ref_protected(?: == true)? &&/)
+  assert.match(merged, /github\.event_name == 'push'/)
+  assert.match(merged, /github\.event_name == 'workflow_run'/)
+  assert.match(merged, /\.github\/workflows\/quizforge-production-merge-signal\.yml/)
+  assert.doesNotMatch(merged, /PR_TITLE|github\.event\.pull_request\.|\.pull_request\.(?:title|body)/)
+  assert.match(merged, /github\.event\.workflow_run\.head_repository\.id == 1307099196/)
+  assert.match(merged, /github\.event\.workflow_run\.head_branch == 'application\/production'/)
+  assert.match(merged, /github\.event\.workflow_run\.event == 'push'/)
+  assert.match(merged, /github\.run_attempt == 1/)
+  assert.match(merged, /concurrency: &writer-lock\n      group: quizforge-continuation-writer\n      queue: max/)
+  assert.match(failure, /concurrency: \*writer-lock/)
 })
 
 test('autonomy bridge write permissions are scoped to jobs', async () => {
   const workflowPath = path.resolve(__dirname, '../../../.github/workflows/quizforge-autonomy-bridge.yml')
-  const workflow = await fs.readFile(workflowPath, 'utf8')
-  const globalPermissions = workflow.match(/^permissions:\r?\n((?:  [^\r\n]*\r?\n)+)/m)?.[1]
-
-  assert.ok(globalPermissions)
-  assert.match(globalPermissions, /contents: read/)
-  assert.doesNotMatch(globalPermissions, /write/)
-  assert.match(workflow, /retry-once:[\s\S]*?\r?\n    permissions:\r?\n      actions: write\r?\n      issues: write/)
-  assert.match(workflow, /queue-merged-pr:[\s\S]*?\r?\n    permissions:\r?\n      issues: write/)
-  assert.match(workflow, /queue-repeat-failure:[\s\S]*?\r?\n    permissions:\r?\n      issues: write/)
+  const workflow = (await fs.readFile(workflowPath, 'utf8')).replace(/\r\n/g, '\n')
+  const globalPermissions = workflow.match(/^permissions:\n((?:  [^\n]*\n)+)/m)?.[1]
+  assert.equal(globalPermissions?.trim(), 'contents: read')
+  const jobs = workflow.split('\njobs:\n')[1].split(/^  [\w-]+:\n/m).slice(1)
+  assert.deepEqual(jobs.map(job => job.match(/^    permissions:\n((?:      [^\n]+\n)+)/m)[1].trim().split(/\n +/)), [
+    ['actions: write', 'issues: write', 'pull-requests: read'],
+    ['issues: write', 'pull-requests: read'],
+    ['issues: write', 'actions: read', 'pull-requests: read'],
+  ])
   assert.doesNotMatch(workflow, /pull-requests: write/)
 })
 

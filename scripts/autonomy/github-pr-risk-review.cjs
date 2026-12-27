@@ -64,7 +64,7 @@ const TRUSTED_WORKFLOW_BLOBS = Object.freeze({
   '.github/workflows/production-google-oauth-readiness.yml':'37cf7738a0264d748ce6c29800993822fb5c63a9',
   '.github/workflows/production-google-terraform-plan.yml':'e7b1f982e9dd6d59be2d700f2907bb45bbeebfe3',
   '.github/workflows/production-schema.yml':'012d05ed199d9af3f5572c14a674bd4ef513d719',
-  '.github/workflows/quizforge-autonomy-bridge.yml':'5ea764d33dcefe33f37e6af4737e0678187d0aff',
+  '.github/workflows/quizforge-autonomy-bridge.yml':'7df6b18356f061ea83ce2eec87d1b6653cefe227',
   '.github/workflows/security.yml':'826c236ab211865c0b20fb4f1f64a0df3b2592ec',
   '.github/workflows/terraform-aws.yml':'c55cc313a606310ec29c7d7911950c3b0cbf39ba',
   '.github/workflows/trusted-github-pr-verification.yml':'d0aab65860a72bb7ab61ac7f3dbaa903d48e81d0',
