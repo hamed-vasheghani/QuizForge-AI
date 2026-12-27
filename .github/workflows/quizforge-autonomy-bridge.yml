@@ -1,18 +1,15 @@
 name: QuizForge autonomy bridge
 
 on:
-  pull_request_target:
-    branches:
-      - main
-      - application/production
-    types:
-      - closed
+  push:
+    branches: [main]
   workflow_run:
     workflows:
       - CI
       - Mutation testing
       - Desktop preview
       - Security checks
+      - QuizForge production merge signal
     types:
       - completed
 
@@ -20,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: autonomy-bridge-${{ github.event.workflow_run.id || github.event.pull_request.number || github.run_id }}
+  group: autonomy-bridge-${{ github.event.workflow_run.id || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -28,6 +25,7 @@ jobs:
     name: Retry failed PR automation once
     if: >-
       github.event_name == 'workflow_run' &&
+      contains(fromJSON('["CI","Mutation testing","Desktop preview","Security checks"]'), github.event.workflow_run.name) &&
       github.run_attempt == 1 &&
       github.event.workflow_run.run_attempt == 1 &&
       (github.event.workflow_run.conclusion == 'failure' ||
@@ -96,49 +94,133 @@ jobs:
   queue-merged-pr:
     name: Queue merged PR continuation
     if: >-
-      github.event_name == 'pull_request_target' &&
-      github.event.pull_request.merged == true
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.event.repository.id == 1307099196 &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      ((github.event_name == 'push' && github.ref_protected == true && github.event.ref == github.ref &&
+        !github.event.created && !github.event.deleted && !github.event.forced &&
+        github.event.after == github.sha) ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.name == 'QuizForge production merge signal' &&
+        github.event.workflow_run.path == '.github/workflows/quizforge-production-merge-signal.yml' &&
+        github.event.workflow_run.event == 'push' && github.event.workflow_run.run_attempt == 1 &&
+        github.event.workflow_run.repository.id == 1307099196 &&
+        github.event.workflow_run.head_repository.id == 1307099196 &&
+        github.event.workflow_run.head_branch == 'application/production' &&
+        github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-latest
+    concurrency: &writer-lock
+      group: quizforge-continuation-writer
+      queue: max
     permissions:
       issues: write
+      pull-requests: read
     steps:
       - name: Record merge for autonomous continuation
         env:
+          EVENT_KIND: merge
           GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
         shell: bash
-        run: |
+        run: &write-queue |
           set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == hamed-vasheghani/QuizForge-AI && "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_REF" == refs/heads/main ]]
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.repository.id == 1307099196 and .repository.full_name == $repo' "$GITHUB_EVENT_PATH" >/dev/null
 
-          issue_number="$(
-            gh issue list --repo "${REPOSITORY}" --state open               --search '"QuizForge autonomous continuation queue" in:title'               --json number,title               --jq '[.[] | select(.title == "QuizForge autonomous continuation queue")][0].number // empty'
-          )"
+          api="repos/$GITHUB_REPOSITORY"
+          pages() {
+            gh api --paginate "$api/$1" | jq -ces '
+              if length > 0 and all(.[]; type == "array") then add else error("Invalid page") end'
+          }
 
-          if [[ -z "${issue_number}" ]]; then
-            issue_url="$(
-              gh issue create --repo "${REPOSITORY}" \
-                --title "QuizForge autonomous continuation queue" \
-                --body "Durable handoff queue maintained by GitHub Actions. Entries are signals for the ChatGPT/Work continuation loop. Reconcile each entry with the current repository state; one blocked item does not prevent independent backlog work."
-            )"
-            issue_number="${issue_url##*/}"
+          if [[ "$EVENT_KIND" == failure ]]; then
+            # The preceding scope step verified this failed attempt against the live PR.
+            [[ "$GITHUB_EVENT_NAME" == workflow_run ]]
+            record="$(jq -er '
+              select(.action == "completed") | .workflow_run |
+              select(.status == "completed" and .event == "pull_request" and (.conclusion == "failure" or .conclusion == "timed_out") and
+                (.name == "CI" or .name == "Mutation testing" or .name == "Desktop preview" or .name == "Security checks") and
+                (.pull_requests | length) == 1 and .run_attempt > 1) |
+              [.id, .run_attempt, .pull_requests[0].number] |
+              select(all(.[]; type == "number" and . > 0 and floor == .)) | @tsv' "$GITHUB_EVENT_PATH")"
+            read -r run attempt pr <<< "$record"
+            marker="<!-- quizforge-blocked:$run:$attempt -->"
+            body="$(printf 'BLOCKED TASK: PR #%s failed again on attempt %s.\nRun: https://github.com/%s/actions/runs/%s\n\nPreserve the task and its evidence as blocked. Immediately select the highest-value independent actionable backlog task. Revisit this blocker only when distinct new evidence is available.' "$pr" "$attempt" "$GITHUB_REPOSITORY" "$run")"
+          else
+            [[ "$EVENT_KIND" == merge ]]
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              base=main
+              sha="$(jq -er --arg sha "$GITHUB_SHA" '
+                select(.ref == "refs/heads/main" and .created == false and .deleted == false and
+                  .forced == false and .after == $sha) | .after' "$GITHUB_EVENT_PATH")"
+            else
+              [[ "$GITHUB_EVENT_NAME" == workflow_run ]]
+              base=application/production
+              sha="$(jq -er '
+                select(.action == "completed") | .workflow_run |
+                select(.name == "QuizForge production merge signal" and .event == "push" and
+                  .path == ".github/workflows/quizforge-production-merge-signal.yml" and
+                  .status == "completed" and .conclusion == "success" and .run_attempt == 1 and
+                  .repository.id == 1307099196 and .head_repository.id == 1307099196 and
+                  .head_branch == "application/production") | .head_sha' "$GITHUB_EVENT_PATH")"
+            fi
+            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+            # Push delivery can precede PR indexing. Retry reads only.
+            for delay in 0 2 5 10 20; do
+              sleep "$delay"
+              pr="$(pages "commits/$sha/pulls?per_page=100" | jq -er --arg sha "$sha" --arg base "$base" '
+                map(select(.state == "closed" and .base.repo.id == 1307099196 and .base.ref == $base and
+                  .merge_commit_sha == $sha and (.merged_at | type == "string" and (try (fromdateiso8601 > 0) catch false)))) |
+                if length == 0 then ""
+                elif length == 1 and (.[0].number | type == "number" and . > 0 and floor == .) then .[0].number
+                else error("Ambiguous merge") end')"
+              [[ -z "$pr" ]] || break
+            done
+            if [[ -z "$pr" ]]; then
+              echo "::warning::No matching merged PR for $base at $sha after five reads. Inspect the commit-to-PR association manually."
+              exit 0
+            fi
+            marker="<!-- quizforge-merged:$sha -->"
+            body="$(printf 'MERGED: PR #%s\nBase: `%s`\nMerge SHA: `%s`\n\nReconcile the current state and continue the highest-priority unfinished task.' "$pr" "$base" "$sha")"
           fi
 
-          body="$(printf 'MERGED: PR #%s — %s\nBase: `%s`\nMerge SHA: `%s`\n\nNext action: recover the latest repository/CI/deployment state, reconcile any other open PRs or stacked work, then continue the highest-priority unfinished roadmap task.' "${PR_NUMBER}" "${PR_TITLE}" "${BASE_REF}" "${MERGE_SHA}")"
-          gh issue comment "${issue_number}" --repo "${REPOSITORY}" --body "${body}"
+          title='QuizForge autonomous continuation queue'
+          bot='def bot: .user.id == 41898282 and .user.login == "github-actions[bot]" and .user.type == "Bot";'
+          queue_number() {
+            jq -er --arg title "$title" "$bot"'
+              if length == 0 then ""
+              elif length == 1 and (.[0] | .title == $title and .state == "open" and bot and
+                (has("pull_request") | not) and (.number | type == "number" and . > 0 and floor == .))
+              then .[0].number else error("Untrusted or ambiguous queue") end'
+          }
+          issue="$(pages 'issues?state=open&creator=github-actions%5Bbot%5D&per_page=100' |
+            jq -ce --arg title "$title" '
+              if all(.[]; (.title | type) == "string") then map(select(.title == $title))
+              else error("Invalid issue") end' |
+            queue_number)"
+          if [[ -z "$issue" ]]; then
+            issue="$(gh api --method POST "$api/issues" -f title="$title" \
+              -f body='Durable handoff queue maintained by GitHub Actions. Verify entries against current repository state.' |
+              jq -cs '.' | queue_number)"
+            [[ -n "$issue" ]]
+          fi
+
+          found="$(pages "issues/$issue/comments?per_page=100" | jq -r --arg marker "$marker" "$bot"'
+            if all(.[]; (.user.id | type) == "number" and (.body | type) == "string")
+            then any(.[]; bot and (.body == $marker or (.body | startswith($marker + "\n")))) else error("Invalid comment") end')"
+          [[ "$found" == false ]] || exit 0
+          gh api --method POST "$api/issues/$issue/comments" -f body="$marker"$'\n'"$body" >/dev/null
 
   queue-repeat-failure:
     name: Queue repeated workflow failure
     if: >-
       github.event_name == 'workflow_run' &&
+      contains(fromJSON('["CI","Mutation testing","Desktop preview","Security checks"]'), github.event.workflow_run.name) &&
       github.run_attempt == 1 &&
       github.event.workflow_run.run_attempt > 1 &&
       (github.event.workflow_run.conclusion == 'failure' ||
        github.event.workflow_run.conclusion == 'timed_out')
     runs-on: ubuntu-latest
+    concurrency: *writer-lock
     permissions:
       issues: write
       actions: read
@@ -149,28 +231,6 @@ jobs:
         if: steps.scope.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_URL: ${{ github.event.workflow_run.html_url }}
-          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          EVENT_KIND: failure
         shell: bash
-        run: |
-          set -euo pipefail
-
-          issue_number="$(
-            gh issue list --repo "${REPOSITORY}" --state open               --search '"QuizForge autonomous continuation queue" in:title'               --json number,title               --jq '[.[] | select(.title == "QuizForge autonomous continuation queue")][0].number // empty'
-          )"
-
-          if [[ -z "${issue_number}" ]]; then
-            issue_url="$(
-              gh issue create --repo "${REPOSITORY}" \
-                --title "QuizForge autonomous continuation queue" \
-                --body "Durable handoff queue maintained by GitHub Actions. Entries are signals for the ChatGPT/Work continuation loop. Reconcile each entry with the current repository state; one blocked item does not prevent independent backlog work."
-            )"
-            issue_number="${issue_url##*/}"
-          fi
-
-          body="$(printf 'BLOCKED TASK: `%s` failed again on a later attempt on PR #%s.\nRun: %s\nRun ID: `%s`\n\nPreserve the task and its evidence as blocked. Immediately select the highest-value independent actionable backlog task. Revisit this blocker only when distinct new evidence is available.' "${WORKFLOW_NAME}" "${PR_NUMBER}" "${RUN_URL}" "${RUN_ID}")"
-          gh issue comment "${issue_number}" --repo "${REPOSITORY}" --body "${body}"
-
+        run: *write-queue

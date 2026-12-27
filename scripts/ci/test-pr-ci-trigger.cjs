@@ -195,12 +195,16 @@ test('bridge checks the live PR and attempt before retry or escalation, without 
   const queue = source.split('  queue-repeat-failure:\n')[1]
   for (const job of [retry, queue]) {
     assert.match(job, /github\.run_attempt == 1 &&/)
+    assert.ok(job.includes(`contains(fromJSON('["CI","Mutation testing","Desktop preview","Security checks"]'), github.event.workflow_run.name) &&`))
     assert.match(job, /if: steps\.scope\.outputs\.current == 'true'/)
     assert.doesNotMatch(job, /checkout@|gh run rerun/)
   }
   assert.match(retry, /github\.event\.workflow_run\.run_attempt == 1 &&/)
+  assert.match(queue, /github\.event\.workflow_run\.run_attempt > 1 &&/)
   assert.match(retry, /- &check-current-failure/)
   assert.match(queue, /- \*check-current-failure/)
+  assert.match(queue, /run: \*write-queue/)
+  assert.match(queue, /EVENT_KIND: ['"]?failure/)
   const [scope, submit] = [...retry.matchAll(/^        run: \|\n((?:(?:          .*|)\n)+)/gm)]
     .map(match => match[1].replace(/^          /gm, ''))
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-'))
@@ -246,6 +250,108 @@ test('bridge checks the live PR and attempt before retry or escalation, without 
   assert.deepEqual(execute(submit).calls, [post, 'pr comment 17 --repo'])
   const uncertain = execute(submit, pr, { ...run, run_attempt: 2 }, 1)
   assert.deepEqual(uncertain.calls, [post, 'api repos/org/app/actions/runs/42 --jq {run_attempt,status,conclusion}'])
+})
+
+test('bridge queues only identified merges on protected targets, once, using metadata alone', t => {
+  const source = fs.readFileSync(path.join(repositoryRoot, '.github/workflows/quizforge-autonomy-bridge.yml'), 'utf8')
+    .replace(/\r\n/g, '\n').split('  queue-merged-pr:\n')[1].split('  queue-repeat-failure:\n')[0]
+  assert.match(source, /EVENT_KIND: ['"]?merge/)
+  const script = source.match(/^        run: &write-queue \|\n((?:(?:          .*|)\n)+)/m)[1].replace(/^          /gm, '')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-bridge-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const repository = { id: 1307099196, full_name: 'hamed-vasheghani/QuizForge-AI' }
+  const sha = 'a'.repeat(40)
+  const push = { repository, ref: 'refs/heads/main', after: sha, forced: false, created: false, deleted: false }
+  const production = 'application/production'
+  const signal = { name: 'QuizForge production merge signal', event: 'push', status: 'completed',
+    path: '.github/workflows/quizforge-production-merge-signal.yml', head_branch: production, head_sha: sha,
+    conclusion: 'success', run_attempt: 1, repository, head_repository: repository }
+  const pr = { number: 17, state: 'closed', merged_at: '2026-12-27T01:00:00Z', merge_commit_sha: sha,
+    base: { ref: 'main', repo: repository }, title: 'DO-NOT-COPY $(touch executed)', body: 'DO-NOT-COPY' }
+  const bot = { id: 41898282, login: 'github-actions[bot]', type: 'Bot' }
+  const queue = { number: 549, title: 'QuizForge autonomous continuation queue', state: 'open', user: bot }
+  const marker = `<!-- quizforge-merged:${sha} -->`
+  const mock = `
+    sleep() { :; }
+    gh() {
+      case "$1 $2 $3\${4:+ $4}" in
+        "api --paginate repos/$GITHUB_REPOSITORY/commits/$SHA/pulls?per_page=100") echo "$PRS" ;;
+        "api --paginate repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100") echo "$ISSUES" ;;
+        "api --paginate repos/$GITHUB_REPOSITORY/issues/549/comments?per_page=100") echo "$COMMENTS" ;;
+        "api --method POST repos/$GITHUB_REPOSITORY/issues"|"api --method POST repos/$GITHUB_REPOSITORY/issues/549/comments")
+          echo "POST $4" >> writes
+          printf '%s\\n' "$@" >> payload
+          if [[ "$FAIL" == 1 ]]; then return 1; fi
+          echo "$CREATED" ;;
+        *) echo "$*" >> unexpected; return 2 ;;
+      esac
+    }
+  `
+  const pages = arrays => arrays.map(page => JSON.stringify(page)).join('\n')
+  function execute({ event = push, prs = [[pr]], issues = [[queue]], comments = [[]], fail = 0, attempt = 1, kind = 'merge' } = {}) {
+    fs.writeFileSync(path.join(dir, 'event'), typeof event === 'string' ? event : JSON.stringify(event))
+    for (const file of ['writes', 'payload', 'unexpected']) fs.writeFileSync(path.join(dir, file), '')
+    const result = spawnSync(bashExecutable(), ['-c', mock + script], { cwd: dir, encoding: 'utf8', timeout: 10000,
+      env: { PATH: process.env.PATH, GITHUB_EVENT_PATH: 'event', GH_TOKEN: 'offline', EVENT_KIND: kind,
+        GITHUB_EVENT_NAME: event.workflow_run ? 'workflow_run' : 'push', GITHUB_RUN_ATTEMPT: String(attempt),
+        GITHUB_SHA: sha, GITHUB_REF: push.ref, GITHUB_REF_PROTECTED: 'true', GITHUB_REPOSITORY: repository.full_name, SHA: sha,
+        PRS: pages(prs), ISSUES: pages(issues), CREATED: JSON.stringify(queue),
+        COMMENTS: pages(comments), FAIL: String(fail) } })
+    const read = file => fs.readFileSync(path.join(dir, file), 'utf8')
+    assert.ifError(result.error)
+    assert.equal(read('unexpected'), '')
+    assert.equal(fs.existsSync(path.join(dir, 'executed')), false)
+    assert.doesNotMatch(read('payload') + result.stdout + result.stderr, /DO-NOT-COPY/)
+    return { status: result.status, writes: read('writes').trim().split('\n').filter(Boolean), body: read('payload'), error: result.stderr }
+  }
+  const comment = 'POST repos/' + repository.full_name + '/issues/549/comments'
+  const creation = 'POST repos/' + repository.full_name + '/issues'
+  const merged = execute({ prs: [[{ ...pr, number: 18, merge_commit_sha: 'b'.repeat(40) }], [pr]],
+    issues: [[{ ...queue, number: 44, title: 'unrelated' }], [queue]] })
+  assert.equal(merged.status, 0, merged.error)
+  assert.deepEqual(merged.writes, [comment])
+  assert.ok(merged.body.includes(marker) && merged.body.includes('#17') && merged.body.includes('main'))
+  const completed = patch => ({ repository, action: 'completed', workflow_run: { ...signal, ...patch } })
+  const prodPr = { ...pr, base: { ref: production, repo: repository } }
+  const prod = execute({ event: completed({}), prs: [[prodPr]], issues: [[]] })
+  assert.equal(prod.status, 0, prod.error)
+  assert.deepEqual(prod.writes, [creation, comment])
+  assert.ok(prod.body.includes(production) && prod.body.includes(marker))
+  const failure = { id: 42, run_attempt: 2, name: 'CI', event: 'pull_request', conclusion: 'failure',
+    status: 'completed', pull_requests: [pr], html_url: 'DO-NOT-COPY', repository, head_repository: repository }
+  const blocked = execute({ kind: 'failure', event: completed(failure) })
+  assert.equal(blocked.status, 0, blocked.error)
+  assert.deepEqual(blocked.writes, [comment])
+  assert.ok(blocked.body.includes('<!-- quizforge-blocked:42:2 -->') && blocked.body.includes('/actions/runs/42'))
+  assert.deepEqual(execute({ kind: 'failure', event: completed(failure),
+    comments: [[{ user: bot, body: '<!-- quizforge-blocked:42:2 -->\nBLOCKED TASK' }]] }).writes, [])
+  const duplicate = { user: bot, body: marker }
+  assert.deepEqual(execute({ comments: [[{ ...duplicate, body: 'other' }], [duplicate]] }).writes, [])
+  assert.deepEqual(execute({ comments: [[{ ...duplicate, user: { ...bot, id: 3 } },
+    { ...duplicate, body: marker + ' suffix' }]] }).writes, [comment])
+  for (const bad of [{ attempt: 2 }, { event: { ...push, forced: true } }, { event: { ...push, ref: 'refs/heads/other' } },
+    { event: { ...push, after: 'd'.repeat(40) } }, { event: { ...push, created: true } }, { event: { ...push, deleted: true } },
+    { event: { ...push, repository: { ...repository, id: 1 } } }, { prs: [[]] }, { prs: [[pr], [{ ...pr, number: 18 }]] },
+    { kind: 'failure', event: completed({ ...failure, run_attempt: 1 }) },
+    { kind: 'failure', event: completed({ ...failure, name: signal.name }) },
+    { kind: 'failure', event: completed({ ...failure, pull_requests: [pr, pr] }) },
+    { issues: [[{ ...queue, user: { ...bot, id: 3 } }]] }, { issues: [[{ ...queue, pull_request: {} }]] },
+    { issues: [[queue], [{ ...queue, number: 550 }]] }, { prs: [[prodPr]] }, { prs: [[{ ...pr, merged_at: null }]] },
+    { prs: [[{ ...pr, merged_at: 'not a date' }]] }, { prs: [[{ ...pr, number: '17' }]] }, { prs: [[{ ...pr, merge_commit_sha: 'c'.repeat(40) }]] },
+    { prs: [[{ ...pr, base: { ...pr.base, repo: { id: 1 } } }]] },
+    ...[{ head_repository: { id: 1 } }, { repository: { id: 1 } }, { name: 'wrong' }, { head_sha: 'bad' }, { path: '.github/workflows/other.yml' }, { head_branch: 'main' }, { event: 'pull_request' },
+      { conclusion: 'failure' }, { run_attempt: 2 }].map(patch => ({ event: completed(patch), prs: [[prodPr]] })),
+  ]) assert.deepEqual(execute(bad).writes, [], JSON.stringify(bad))
+  for (const invalid of [{ kind: 'other' }, { event: '{' }, { prs: [] }, { issues: [] }, { comments: [] }, { comments: [null] }]) {
+    const result = execute(invalid)
+    assert.notEqual(result.status, 0)
+    assert.deepEqual(result.writes, [])
+  }
+  for (const endpoint of [comment, creation]) {
+    const failed = execute({ issues: endpoint === comment ? [[queue]] : [[]], fail: 1 })
+    assert.notEqual(failed.status, 0)
+    assert.deepEqual(failed.writes, [endpoint])
+  }
 })
 
 function runClassifier(cwd, overrides = {}, classifierContents) {
