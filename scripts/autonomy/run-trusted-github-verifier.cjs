@@ -77,6 +77,7 @@ async function runTrustedGithubVerifier() {
 }
 
 const manualInstructions = Object.freeze({
+  owner_auto_merge_check:'Confirm that Allow auto-merge is disabled in the repository owner settings.',
   owner_bypass_check:'Confirm the bypass list in Protect main using the owner settings.',
   protected_change:'Review protected paths and side effects against this exact revision.',
   workflow_change:'Independently review changed workflows and recompute their blob pins.',
