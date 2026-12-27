@@ -1,5 +1,7 @@
 # Quiz From Notes application development
 
+Apply the [development procedures on protected main](https://github.com/hamed-vasheghani/QuizForge-AI/blob/main/AGENTS.md) and linked guides for review, verification, autonomous work, handoffs, publication and merging. Verify the trusted revision before use. Keep stricter application rules, report unavailable tooling and stop affected work if guidance cannot be verified. This grants no new permissions.
+
 ## Required design rules
 
 1. **Single source of truth.** Give each shared business rule one implementation wherever practical. Reuse it from all callers. Document necessary platform differences and their shared contract.
