@@ -29,3 +29,18 @@ test('client grading agrees with the shared complete and incomplete concept case
     }
   }
 })
+
+test('learner answers follow the same period cases as generated concept keys', () => {
+  const path = new URL('../../backend/tests/concept_period_cases.json', import.meta.url)
+  for (const { answer, groups, complete } of JSON.parse(readFileSync(path, 'utf8'))) {
+    const key = groups.map(([alias]) => alias).join(' and ').toLowerCase()
+    const item = {
+      ...question,
+      correct_answer: key,
+      accepted_answers: [key],
+      grading: { ...question.grading, answer_groups: groups, required_group_count: groups.length },
+    }
+    assert.equal(gradeShortAnswer(item, answer).correct, complete, answer)
+    if (complete) assert.equal(gradeShortAnswer(item, answer.slice(0, -1)).correct, true, answer)
+  }
+})

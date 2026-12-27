@@ -172,6 +172,91 @@ assertEqual(
   true,
 )
 
+for (const [alias, answer, expected] of [
+  ['brain', 'Brain.', true],
+  ['rib cage', 'Rib cage.', true],
+  ['rib cage', 'Rib Cage.', true],
+  ['heart and lungs', 'Heart and lungs.', true],
+  ['brain', 'Braim.', false],
+  ['memory', 'memoru.', true],
+  ['knowledge', 'kzowledxe.', true],
+  ['memory', 'memorxx.', false],
+  ['memory', 'no memoru.', false],
+  ['memory', 'extra memoru.', false],
+  ['colour', 'color.', true],
+  ['T-cell', 'T-cell.', true],
+  ['short-term', 'Short-term.', true],
+  ['short-term', 'Short--term.', false],
+  ['brain', 'Not brain.', false],
+  ['brain', 'brain..', false],
+  ['brain', 'extra brain.', false],
+  ['ATP', 'ATP.', false],
+  ['ATP', 'atp.', false],
+  ['S1.2', 'S1.2.', false],
+  ['A.B.', 'A.B.', true],
+] as const) {
+  assertEqual(gradeShortAnswer(singleConceptQuestion(alias), answer).correct, expected)
+}
+
+const ambiguousOrgan = singleConceptQuestion('lungs')
+for (const duplicate of ['lungs', 'LUNGS']) {
+  assertEqual(gradeShortAnswer({
+    ...ambiguousOrgan,
+    grading: { ...ambiguousOrgan.grading!, answer_groups: [['lungs'], [duplicate]] },
+  }, 'Lungs.').correct, false)
+}
+
+// A sentence-ending period must not expose the whole two-edit allowance
+// to words whose prefixes reverse the meaning of the same root.
+for (const [first, second] of [
+  ['increased', 'decreased'],
+  ['hypertension', 'hypotension'],
+  ['effective', 'ineffective'],
+  ['activation', 'inactivation'],
+  ['activated', 'deactivated'],
+  ['regulated', 'unregulated'],
+  ['practical', 'impractical'],
+  ['permeable', 'impermeable'],
+  ['mobilized', 'immobilized'],
+  ['legitimate', 'illegitimate'],
+  ['reversible', 'irreversible'],
+  ['responsible', 'irresponsible'],
+  ['typical', 'atypical'],
+  ['symptomatic', 'asymptomatic'],
+  ['aerobic', 'anaerobic'],
+]) {
+  for (const [expected, opposite] of [[first, second], [second, first]]) {
+    const item = singleConceptQuestion(expected)
+    for (const suffix of ['', '.']) {
+      assertEqual(gradeShortAnswer(item, expected + suffix).correct, true)
+      assertEqual(gradeShortAnswer(item, opposite + suffix).correct, false)
+      assertEqual(gradeShortAnswer(
+        singleConceptQuestion(expected + ' change'), opposite + ' change' + suffix,
+      ).correct, false)
+      assertEqual(gradeShortAnswer({
+        ...item,
+        grading: { ...item.grading!, answer_groups: [[expected, opposite]] },
+      }, opposite + suffix).correct, true)
+    }
+  }
+}
+
+const acronym = singleConceptQuestion('Adenosine triphosphate')
+assertEqual(gradeShortAnswer({
+  ...acronym,
+  grading: { ...acronym.grading!, answer_groups: [['Adenosine triphosphate', 'ATP']] },
+}, 'atp.').correct, false)
+
+const compound = singleConceptQuestion('Research and development and cost')
+assertEqual(gradeShortAnswer({
+  ...compound,
+  grading: {
+    ...compound.grading!,
+    answer_groups: [['RESEARCH AND DEVELOPMENT'], ['cost']],
+    required_group_count: 2,
+  },
+}, 'Research and development and cost.').correct, true)
+
 assertEqual(
   gradeShortAnswer(
     singleConceptQuestion('learning'),
@@ -406,6 +491,8 @@ const exactQuestion: ShortAnswerQuestion = {
     numeric_unit: '',
   },
 }
+
+assertEqual(gradeShortAnswer(exactQuestion, 'HTTP 404.').correct, false)
 
 assertEqual(
   gradeShortAnswer(
