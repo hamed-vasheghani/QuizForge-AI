@@ -349,6 +349,13 @@ test('integration coordinator source and tests trigger autonomy verification', (
     'scripts/autonomy/test/integration-coordinator.test.cjs',
     'scripts/autonomy/trusted-integration-verifier.cjs',
     'scripts/autonomy/test/trusted-integration-verifier.test.cjs',
+    'scripts/autonomy/agent-runner.cjs',
+    'scripts/autonomy/agent-graph.cjs',
+    'scripts/autonomy/candidate-checks.cjs',
+    'scripts/autonomy/local-agent.cjs',
+    'scripts/autonomy/test/agent-runner.test.cjs',
+    'scripts/autonomy/test/candidate-checks.test.cjs',
+    'scripts/autonomy/test/local-agent.test.cjs',
     'scripts/autonomy/checkpoint-history-store.cjs',
     'scripts/autonomy/test/checkpoint-history.test.cjs',
     'scripts/autonomy/github-pr-risk-review.cjs',
@@ -387,6 +394,7 @@ test('integration coordinator source and tests trigger autonomy verification', (
   const autonomyJob = workflow.slice(autonomyJobStart, requiredGateStart)
   assert.match(autonomyJob, /node --test scripts\/autonomy\/test\/optimization-orchestrator\.test\.cjs scripts\/autonomy\/test\/automatic-merge-policy\.test\.cjs scripts\/autonomy\/test\/integration-coordinator\.test\.cjs scripts\/autonomy\/test\/trusted-integration-verifier\.test\.cjs scripts\/autonomy\/test\/github-native-preflight\.test\.cjs scripts\/autonomy\/test\/github-pr-risk-review\.test\.cjs scripts\/autonomy\/test\/batch-task-queue\.test\.cjs scripts\/autonomy\/test\/checkpoint-history\.test\.cjs/,
     'autonomy CI must execute policy, coordinator, and verifier regression suites when classified relevant')
+  assert.ok(autonomyJob.includes('node --test scripts/autonomy/test/agent-runner.test.cjs scripts/autonomy/test/candidate-checks.test.cjs scripts/autonomy/test/local-agent.test.cjs'))
 })
 
 test('Local Qwen diagnostic dispatch requires and records exact tool and application revisions before downloads', () => {
