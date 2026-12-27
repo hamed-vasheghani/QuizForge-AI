@@ -88,8 +88,12 @@ jobs:
             exit 1
           fi
 
-          gh pr comment "${PR_NUMBER}" --repo "${REPOSITORY}" \
-            --body "QuizForge autonomy bridge requested one retry of the failed jobs in run $RUN_ID. If it fails again, its blocker will be recorded while the Coordinator selects another independent actionable task."
+          # Use the issues permission already granted to this job. Never repeat a submitted retry.
+          if ! gh api --method POST "repos/$REPOSITORY/issues/$PR_NUMBER/comments" \
+            -f body="QuizForge autonomy bridge requested one retry of the failed jobs in run $RUN_ID. If it fails again, its blocker will be recorded while the Coordinator selects another independent actionable task." >/dev/null; then
+            echo "::error::Retry submitted for run $RUN_ID, but its PR comment could not be confirmed."
+            exit 1
+          fi
 
   queue-merged-pr:
     name: Queue merged PR continuation
