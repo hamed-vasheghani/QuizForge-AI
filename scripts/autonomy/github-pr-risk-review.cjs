@@ -35,7 +35,7 @@ const TRUSTED_WORKFLOW_BLOBS = Object.freeze({
   '.github/workflows/aws-production-inventory.yml':'e5572c4b94566e4c783c46cadf6e17f12180c488',
   '.github/workflows/aws-staging-ai-budget.yml':'9c78fff515dac04a49a020121465952ff70aefa6',
   '.github/workflows/backend-ecr.yml':'9773184f818d0fd313b9955723b02e1de8c2fb28',
-  '.github/workflows/ci.yml':'1fddf52138accf087cda523af7227343c2ab9a74',
+  '.github/workflows/ci.yml':'be53811edfd55f3db9cb0789e0dae90845c7a11a',
   '.github/workflows/cognito-sms-activation.yml':'6fb9744da4096ffa60052c356198d433c25eaaec',
   '.github/workflows/desktop-auth-readiness.yml':'36f487901e7c0fe2d6d7da6839c157eae0839746',
   '.github/workflows/desktop-native-client-registration.yml':'6f6527d6763b311474af718d1a178d52a4537050',
@@ -67,7 +67,7 @@ const TRUSTED_WORKFLOW_BLOBS = Object.freeze({
   '.github/workflows/quizforge-autonomy-bridge.yml':'2e99858a2147c06dd075a14fa1c3241d3372bc27',
   '.github/workflows/security.yml':'826c236ab211865c0b20fb4f1f64a0df3b2592ec',
   '.github/workflows/terraform-aws.yml':'c55cc313a606310ec29c7d7911950c3b0cbf39ba',
-  '.github/workflows/trusted-github-pr-verification.yml':'8cb5292ea24dd94112a8c46c34193b61d30fb4b3',
+  '.github/workflows/trusted-github-pr-verification.yml':'d0aab65860a72bb7ab61ac7f3dbaa903d48e81d0',
 })
 
 const TRUSTED_CODE_PATHS = Object.freeze([
@@ -216,7 +216,7 @@ async function readAllArray(path, read, {countFromResponse = false, expectedCoun
   return null
 }
 
-async function readWorkflowInventory(ref, read) {
+async function readWorkflowInventory(ref, read, pinned = true) {
   const result = await read(API + '/contents/.github/workflows?ref=' + ref)
   if (!Array.isArray(result) || result.length !== Object.keys(TRUSTED_WORKFLOW_BLOBS).length) return null
   const observed = new Map()
@@ -228,21 +228,42 @@ async function readWorkflowInventory(ref, read) {
   const expectedPaths = Object.keys(TRUSTED_WORKFLOW_BLOBS).sort()
   if (JSON.stringify([...observed.keys()].sort()) !== JSON.stringify(expectedPaths)) return null
   for (const [path,expectedSha] of Object.entries(TRUSTED_WORKFLOW_BLOBS)) {
-    if (observed.get(path) !== expectedSha) return null
+    if (pinned && observed.get(path) !== expectedSha) return null
   }
   return observed
 }
 
-async function verifyTrustedCode(baseSha, headSha, read) {
+async function readTrustedCode(baseSha, headSha, read) {
   const rows = await Promise.all(TRUSTED_CODE_PATHS.map(async path => {
     const [baseFile,headFile] = await Promise.all([
       read(API + '/contents/' + path + '?ref=' + baseSha),
       read(API + '/contents/' + path + '?ref=' + headSha),
     ])
-    return baseFile?.type === 'file' && headFile?.type === 'file' &&
-      SHA.test(baseFile.sha ?? '') && baseFile.sha === headFile.sha
+    if (baseFile?.type !== 'file' || headFile?.type !== 'file' ||
+        !SHA.test(baseFile.sha ?? '') || !SHA.test(headFile.sha ?? '')) return null
+    return {path,base:baseFile.sha,head:headFile.sha}
   }))
-  return rows.every(Boolean)
+  return rows.every(Boolean) ? rows : null
+}
+
+// A changed blob is evidence of work requiring manual inspection, never a new
+// trust anchor. Reject unreported changes, additions, deletions and renames.
+function reconcileProtected(files, workflows, code, manual) {
+  const tracked = new Map(code.map(row => [row.path,row]))
+  for (const [path,head] of workflows) tracked.set(path,{path,base:TRUSTED_WORKFLOW_BLOBS[path],head})
+  const byName = new Map(files.map(file => [file.filename,file]))
+  for (const file of files) {
+    if ((file.filename.startsWith('.github/workflows/') && !tracked.has(file.filename)) ||
+        (file.previous_filename && (tracked.has(file.previous_filename) ||
+          file.previous_filename.startsWith('.github/workflows/')))) return false
+  }
+  for (const {path,base,head} of tracked.values()) {
+    const file = byName.get(path)
+    if (base === head && !file) continue
+    if (!manual || base === head || file?.status !== 'modified' || file.sha !== head) return false
+    manual.add(TRUSTED_CODE_PATHS.includes(path) ? 'verifier_change' : 'workflow_change')
+  }
+  return true
 }
 
 function validatedFileList(files, expectedCount) {
@@ -312,11 +333,21 @@ function classifyRisk(fileSet) {
   return {risk:'low_risk',categories:[...categories].sort(),highRiskPaths:[],workflowEffects}
 }
 
-function checkProtectedRules(ruleset) {
+function expectedRuleTypes(rules) {
+  const required = ['deletion','non_fast_forward','pull_request','required_status_checks']
+  return Array.isArray(rules) && rules.length === required.length &&
+    required.every(type => rules.some(rule => rule?.type === type))
+}
+
+function checkProtectedRules(ruleset, manual) {
+  // Read-only installations cannot see bypass actors. Absence is never proof
+  // of an empty list. Only the separate non-authorizing report can flag it.
+  const hidden = ruleset && !Object.hasOwn(ruleset,'bypass_actors')
+  if (hidden && manual) manual.add('owner_bypass_check')
+  else if (!Array.isArray(ruleset?.bypass_actors) || ruleset.bypass_actors.length !== 0) return null
   if (ruleset?.id !== RULESET_ID || ruleset.enforcement !== 'active' ||
       ruleset.source_type !== 'Repository' || ruleset.source !== REPOSITORY ||
-      ruleset.target !== 'branch' || !Array.isArray(ruleset.bypass_actors) ||
-      ruleset.bypass_actors.length !== 0 || !Array.isArray(ruleset.rules) ||
+      ruleset.target !== 'branch' || !expectedRuleTypes(ruleset.rules) ||
       !Array.isArray(ruleset.conditions?.ref_name?.include) ||
       !ruleset.conditions.ref_name.include.includes('~DEFAULT_BRANCH') ||
       !Array.isArray(ruleset.conditions.ref_name.exclude) ||
@@ -326,7 +357,7 @@ function checkProtectedRules(ruleset) {
   if (statusRule?.strict_required_status_checks_policy !== true ||
       !Array.isArray(statusRule.required_status_checks) || statusRule.required_status_checks.length === 0 ||
       !prRule || !Number.isSafeInteger(prRule.required_approving_review_count) ||
-      !Array.isArray(prRule.required_reviewers)) return null
+      prRule.required_approving_review_count < 0 || !Array.isArray(prRule.required_reviewers)) return null
   if (prRule.required_reviewers.length !== 0) return null
   return {
     requiredChecks:statusRule.required_status_checks,
@@ -345,9 +376,8 @@ function checkRulesetInventory(rulesets) {
 }
 
 function checkEffectiveRules(effective, ruleset) {
-  if (!Array.isArray(effective) || effective.length === 0) return null
-  const allowed = new Set(['deletion','non_fast_forward','pull_request','required_status_checks'])
-  if (effective.some(rule => !allowed.has(rule?.type) || rule.ruleset_id !== RULESET_ID ||
+  if (!expectedRuleTypes(effective)) return null
+  if (effective.some(rule => rule.ruleset_id !== RULESET_ID ||
       rule.ruleset_source_type !== 'Repository' || rule.ruleset_source !== REPOSITORY)) return null
   const pull = effective.find(rule => rule.type === 'pull_request')?.parameters
   const status = effective.find(rule => rule.type === 'required_status_checks')?.parameters
@@ -361,15 +391,22 @@ function checkEffectiveRules(effective, ruleset) {
   return sha256(JSON.stringify(effective))
 }
 
-function verifyReviews(reviews, pr, headSha, requiredApprovals) {
+function verifyReviews(reviews, pr, headSha, requiredApprovals, manual) {
   if (!Array.isArray(reviews)) return null
   const latest = new Map()
   for (const review of reviews) {
     if (!Number.isSafeInteger(review?.id) || !Number.isSafeInteger(review?.user?.id) ||
         typeof review.user.login !== 'string' || typeof review.user.type !== 'string' ||
         typeof review.state !== 'string' || typeof review.submitted_at !== 'string' ||
-        typeof review.body !== 'string' || review.body.trim() !== '' ||
+        typeof review.body !== 'string' || !['APPROVED','CHANGES_REQUESTED','COMMENTED','DISMISSED'].includes(review.state) ||
         !SHA.test(review.commit_id ?? '')) return null
+    if (review.body.trim()) {
+      if (!manual) return null
+      manual.add('discussion')
+    }
+    // GitHub changes a dismissed review's state to DISMISSED. A subsequent
+    // comment cannot clear a change request that is still outstanding.
+    if (review.state === 'CHANGES_REQUESTED') return null
     const previous = latest.get(review.user.id)
     const time = Date.parse(review.submitted_at)
     if (!Number.isFinite(time)) return null
@@ -378,21 +415,26 @@ function verifyReviews(reviews, pr, headSha, requiredApprovals) {
     }
   }
   let approvals = 0
-  let blockingReview = false
   for (const {review} of latest.values()) {
-    if (!['APPROVED','CHANGES_REQUESTED','COMMENTED','DISMISSED'].includes(review.state)) return null
-    if (review.state === 'CHANGES_REQUESTED') blockingReview = true
     if (review.state !== 'APPROVED' || review.commit_id !== headSha ||
         review.user.id === pr.user?.id || review.user.type !== 'User' ||
         !['OWNER','MEMBER','COLLABORATOR'].includes(review.author_association)) continue
     approvals += 1
   }
-  if (blockingReview || approvals < requiredApprovals) return null
-  return {decision:blockingReview ? 'CHANGES_REQUESTED' : approvals ? 'APPROVED' : 'NO_CHANGES_REQUESTED',
+  if (approvals < requiredApprovals) return null
+  return {decision:approvals ? 'APPROVED' : 'NO_CHANGES_REQUESTED',
     approvals,requiredApprovals,latestReviewCount:latest.size}
 }
 
-async function snapshot(prNumber, read, expectedRequiredRunId) {
+function validComment(comment) {
+  return Number.isSafeInteger(comment?.id) && comment.id > 0 && Number.isSafeInteger(comment.user?.id) &&
+    typeof comment.user.login === 'string' && typeof comment.user.type === 'string' &&
+    typeof comment.body === 'string' && Number.isFinite(Date.parse(comment.created_at)) &&
+    Number.isFinite(Date.parse(comment.updated_at))
+}
+
+async function snapshot(prNumber, read, expectedRequiredRunId, disposition = false) {
+  const manual = disposition ? new Set() : null
   const [repo,pr,main,ruleset,rulesets,effectiveRules,classicProtection] = await Promise.all([
     read(API),read(API + '/pulls/' + prNumber),read(API + '/branches/' + TARGET),
     read(API + '/rulesets/' + RULESET_ID),
@@ -410,29 +452,31 @@ async function snapshot(prNumber, read, expectedRequiredRunId) {
       pr.base?.ref !== TARGET || pr.base?.repo?.id !== REPOSITORY_ID || pr.base?.sha !== baseSha ||
       pr.head?.repo?.id !== REPOSITORY_ID || !Number.isSafeInteger(pr.changed_files) ||
       pr.changed_files < 1 || pr.changed_files > MAX_FILES || !Number.isSafeInteger(pr.user?.id)) return null
-  const rules = checkProtectedRules(ruleset)
+  const rules = checkProtectedRules(ruleset,manual)
   const effectiveRulesSha256 = checkEffectiveRules(effectiveRules,ruleset)
   if (!rules || !checkRulesetInventory(rulesets) || !effectiveRulesSha256 ||
       classicProtection?.__httpStatus !== 404) return null
-  const [filesRaw,reviews,comments,discussion,checkRuns,workflowBase,workflowHead,codeTrusted] = await Promise.all([
+  const [filesRaw,reviews,comments,discussion,checkRuns,workflowBase,workflowHead,codeRows] = await Promise.all([
     readAllArray('/pulls/' + prNumber + '/files',read,{expectedCount:pr.changed_files}),
     readAllArray('/pulls/' + prNumber + '/reviews',read),
     readAllArray('/pulls/' + prNumber + '/comments',read),
     readAllArray('/issues/' + prNumber + '/comments',read),
     readAllArray('/commits/' + headSha + '/check-runs',read,{countFromResponse:true,itemKey:'check_runs'}),
-    readWorkflowInventory(baseSha,read),readWorkflowInventory(headSha,read),
-    verifyTrustedCode(baseSha,headSha,read),
+    readWorkflowInventory(baseSha,read),readWorkflowInventory(headSha,read,!disposition),
+    readTrustedCode(baseSha,headSha,read),
   ])
-  if (!filesRaw || !reviews || !comments || !discussion || !checkRuns || !workflowBase || !workflowHead || !codeTrusted) return null
-  if (JSON.stringify([...workflowBase].sort(([a],[b]) => a.localeCompare(b))) !==
-      JSON.stringify([...workflowHead].sort(([a],[b]) => a.localeCompare(b)))) return null
+  if (!filesRaw || !reviews || !comments || !discussion || !checkRuns || !workflowBase || !workflowHead || !codeRows) return null
   const fileSet = validatedFileList(filesRaw,pr.changed_files)
-  if (!fileSet) return null
-  const reviewEvidence = verifyReviews(reviews,pr,headSha,rules.requiredApprovals)
+  if (!fileSet || !reconcileProtected(fileSet.files,workflowHead,codeRows,manual)) return null
+  const reviewEvidence = verifyReviews(reviews,pr,headSha,rules.requiredApprovals,manual)
   if (!reviewEvidence) return null
-  // REST review-comment objects have no resolved-thread field. Never infer that
-  // an inline discussion is resolved from its replies or approval state.
-  if (comments.length !== 0 || discussion.length !== 0) return null
+  // REST does not prove resolution. Preserve every discussion for independent
+  // thread review, even if its author is a bot. Never mark it resolved here.
+  if (pr.comments !== discussion.length || pr.review_comments !== comments.length) return null
+  if (comments.length || discussion.length) {
+    if (!manual || !comments.every(validComment) || !discussion.every(validComment)) return null
+    manual.add('discussion')
+  }
 
   const checks = []
   for (const required of rules.requiredChecks) {
@@ -474,15 +518,21 @@ async function snapshot(prNumber, read, expectedRequiredRunId) {
   if (run?.id !== gateRunId || run.workflow_id !== CI_WORKFLOW_ID ||
       run.path !== '.github/workflows/ci.yml' || run.event !== 'pull_request' ||
       run.head_sha !== headSha || run.status !== 'completed' || run.conclusion !== 'success' ||
-      run.repository?.id !== REPOSITORY_ID || !associatedByCommit || !runAssociationAgrees ||
+      run.repository?.id !== REPOSITORY_ID || run.head_repository?.id !== REPOSITORY_ID || !associatedByCommit || !runAssociationAgrees ||
       (expectedRequiredRunId !== undefined && gateRunId !== expectedRequiredRunId)) return null
   const risk = classifyRisk(fileSet.files)
+  if (manual && risk.risk === 'high_risk') manual.add('protected_change')
   return {
     repositoryId:REPOSITORY_ID,ownerId:OWNER_ID,prNumber,headSha,baseSha,
     diffSha256:fileSet.diffSha256,changedFiles:fileSet.files.length,diffBytes:fileSet.diffBytes,
     risk,reviewEvidence,reviewEvidenceSha256:sha256(JSON.stringify(reviews)),
     rulesetSha256:rules.rulesetSha256,effectiveRulesSha256,checks,workflowRunId:gateRunId,
-    reviewThreads:'none_reported_by_rest',
+    reviewThreads:comments.length ? 'resolution_unknown' : 'none_reported_by_rest',
+    ...(manual ? {
+      manualChecks:[...manual].sort(),
+      discussionSha256:sha256(JSON.stringify([comments,discussion])),
+      trustedCodeSha256:sha256(JSON.stringify(codeRows)),
+    } : {}),
   }
 }
 
@@ -514,7 +564,13 @@ async function inspectGithubPrRiskReview(options) {
   }
 }
 
-async function inspectGithubWorkflowRunRiskReview(options) {
+// Neither public inspector accepts a caller-supplied policy or evidence.
+// The workflow's disposition reports required human checks separately from
+// the strict risk inspector, which never accepts unverified observations.
+function inspectWorkflowDisposition(options) { return inspectRun(options,true) }
+function inspectGithubWorkflowRunRiskReview(options) { return inspectRun(options,false) }
+
+async function inspectRun(options,disposition) {
   if (options === null || typeof options !== 'object' || Array.isArray(options) ||
       !Number.isSafeInteger(options.workflowRunId) || options.workflowRunId < 1 ||
       Object.keys(options).some(key => key !== 'workflowRunId')) return blocked('invalid_input')
@@ -525,7 +581,7 @@ async function inspectGithubWorkflowRunRiskReview(options) {
         triggerRun.workflow_id !== TRUSTED_RUNTIME_WORKFLOW_ID ||
         triggerRun.path !== '.github/workflows/ci.yml' || triggerRun.event !== 'pull_request' ||
         triggerRun.status !== 'completed' || triggerRun.conclusion !== 'success' ||
-        triggerRun.repository?.id !== REPOSITORY_ID || !SHA.test(triggerRun.head_sha ?? '')) {
+        triggerRun.repository?.id !== REPOSITORY_ID || triggerRun.head_repository?.id !== REPOSITORY_ID || !SHA.test(triggerRun.head_sha ?? '')) {
       return blocked('trigger_run_untrusted_or_incomplete')
     }
     const associatedPrs = await readAllArray('/commits/' + triggerRun.head_sha + '/pulls',read)
@@ -535,13 +591,19 @@ async function inspectGithubWorkflowRunRiskReview(options) {
       pr.base?.repo?.id === REPOSITORY_ID && Number.isSafeInteger(pr.number) && pr.number > 0)
     if (candidates.length !== 1) return blocked('trigger_pr_association_ambiguous')
     const prNumber = candidates[0].number
-    const first = await snapshot(prNumber,read,options.workflowRunId)
+    const first = await snapshot(prNumber,read,options.workflowRunId,disposition)
     if (!first) return blocked('evidence_missing_stale_or_untrusted')
-    const second = await snapshot(prNumber,read,options.workflowRunId)
+    const second = await snapshot(prNumber,read,options.workflowRunId,disposition)
     const finalTriggerRun = await read(API + '/actions/runs/' + options.workflowRunId)
     if (!second || JSON.stringify(first) !== JSON.stringify(second) ||
         JSON.stringify(triggerRun) !== JSON.stringify(finalTriggerRun)) {
       return blocked('state_changed_during_inspection')
+    }
+    if (disposition && first.manualChecks.length && first.risk.risk !== 'unknown') {
+      return Object.freeze({status:'MANUAL_REVIEW_REQUIRED',mergeAuthorized:false,
+        reason:'independent_review_required',manualChecks:first.manualChecks,
+        repositoryId:REPOSITORY_ID,prNumber,headSha:first.headSha,baseSha:first.baseSha,
+        diffSha256:first.diffSha256,risk:first.risk,triggerWorkflowRunId:options.workflowRunId})
     }
     if (first.risk.risk === 'high_risk') {
       return Object.freeze({status:'BLOCKED',mergeAuthorized:false,reason:'high_risk_change',
@@ -561,6 +623,6 @@ async function inspectGithubWorkflowRunRiskReview(options) {
 }
 
 module.exports = {
-  inspectGithubPrRiskReview, inspectGithubWorkflowRunRiskReview, classifyRisk, WORKFLOW_EFFECT_RULES,
+  inspectGithubPrRiskReview, inspectGithubWorkflowRunRiskReview, inspectWorkflowDisposition, classifyRisk, WORKFLOW_EFFECT_RULES,
   TRUSTED_WORKFLOW_BLOBS, TRUSTED_CODE_PATHS,
 }
