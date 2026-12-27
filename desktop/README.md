@@ -25,11 +25,11 @@ refuses a pre-existing installation and checks per-user registration/removal.
 It makes only signed-out page loads; no credentials or model calls are used.
 Its seven-day artifact is an **unsigned internal preview**,
 not a public release. Packaging never publishes a GitHub release or update feed.
-The signed-out hosted-login check opens the real site, clicks Sign in, verifies
-S256 PKCE and the expected sandboxed Cognito username/password form, then clears
-its temporary browser session. It never enters credentials, exchanges tokens or
-calls generation. This check depends on public site/Cognito availability and does
-not establish authenticated account acceptance.
+The signed-out check opens the email form, returns to sign-in options and
+intercepts the Google redirect before navigation. It verifies S256 PKCE, opens
+the sandboxed Cognito form without provider selection and clears the temporary
+session. It needs both sites online. It never enters credentials, exchanges
+tokens or calls generation. Authenticated acceptance remains separate.
 
 No administrator installation is required. The app is separately versioned.
 
