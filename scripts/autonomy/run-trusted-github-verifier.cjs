@@ -10,6 +10,7 @@ const { inspectWorkflowDisposition, inspectLowRiskPreflight, digestReviewedFiles
 
 const REPOSITORY = 'hamed-vasheghani/QuizForge-AI'
 const REPOSITORY_ID = 1307099196
+const APPLICATION = 'application/production'
 const CI_WORKFLOW_ID = 330113334
 const SHA = /^[a-f0-9]{40}$/
 const SHA256 = /^[a-f0-9]{64}$/
@@ -42,7 +43,7 @@ async function runTrustedGithubVerifier() {
     if (checkedOutSha !== env.GITHUB_SHA) return unverified('trusted_checkout_sha_mismatch')
     const evidence = await inspectWorkflowDisposition({workflowRunId:run.id})
     if (['OBSERVATION_ONLY','MANUAL_REVIEW_REQUIRED'].includes(evidence.status) &&
-        evidence.baseSha !== env.GITHUB_SHA) {
+        (evidence.target === APPLICATION ? evidence.trustedSha : evidence.baseSha) !== env.GITHUB_SHA) {
       return unverified('trusted_default_branch_revision_changed')
     }
     if (['OBSERVATION_ONLY','MANUAL_REVIEW_REQUIRED'].includes(evidence.status) &&
@@ -56,6 +57,10 @@ async function runTrustedGithubVerifier() {
       reason:evidence.reason,
       repositoryId:evidence.repositoryId ?? REPOSITORY_ID,
       triggerWorkflowRunId:run.id,
+    }
+    if (evidence.target === APPLICATION) {
+      report.target = APPLICATION
+      report.trustedSha = evidence.trustedSha
     }
     if (Number.isSafeInteger(evidence.prNumber)) report.prNumber = evidence.prNumber
     if (SHA.test(evidence.headSha ?? '')) report.headSha = evidence.headSha
@@ -78,6 +83,7 @@ async function runTrustedGithubVerifier() {
 }
 
 const manualInstructions = Object.freeze({
+  application_review:'Verify application/production review and bypass settings, check all desktop and release evidence and obtain explicit approval for this exact PR revision.',
   owner_auto_merge_check:'Confirm that Allow auto-merge is disabled in the repository owner settings.',
   owner_bypass_check:'Confirm the bypass list in Protect main using the owner settings.',
   protected_change:'Review protected paths and side effects against this exact revision.',
@@ -94,6 +100,12 @@ function reportOutcome(report, reporting, emit) {
       !Number.isSafeInteger(report.prNumber) || report.prNumber < 1 ||
       !SHA.test(report.headSha ?? '') || !SHA.test(report.baseSha ?? '') ||
       !SHA256.test(report.diffSha256 ?? '')) return 1
+  if (report.target === APPLICATION || report.trustedSha !== undefined ||
+      (Array.isArray(report.manualChecks) && report.manualChecks.includes('application_review'))) {
+    if (report.target !== APPLICATION || !SHA.test(report.trustedSha ?? '') ||
+        report.status !== 'MANUAL_REVIEW_REQUIRED' || report.risk !== 'high_risk' ||
+        !Array.isArray(report.manualChecks) || !report.manualChecks.includes('application_review')) return 1
+  }
   if (report.status === 'OBSERVATION_ONLY') {
     return report.reason === 'read_only_evidence_only' && report.risk === 'low_risk' &&
       !Object.hasOwn(report,'manualChecks') ? 0 : 1

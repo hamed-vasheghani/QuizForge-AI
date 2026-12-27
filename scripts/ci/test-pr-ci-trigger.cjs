@@ -214,15 +214,19 @@ test('bridge checks the live PR and attempt before retry or escalation, without 
   const run = { id: 42, event: 'pull_request', head_sha: pr.head.sha, status: 'completed',
     conclusion: 'failure', run_attempt: 1, pull_requests: [pr] }
   fs.writeFileSync(path.join(dir, 'event'), JSON.stringify({ repository: { id: 9 }, workflow_run: run }))
-  function execute(script, livePr = pr, liveRun = run, post = 0) {
+  function execute(script, livePr = pr, liveRun = run, post = 0, comment = 0) {
     const mock = `
       gh() {
         echo "$1 $2 $3 $4" >> calls
         case "$1 $2" in
           'api repos/org/app/pulls/17') jq "$4" <<< "$PR" ;;
           'api repos/org/app/actions/runs/42') jq "$4" <<< "$RUN" ;;
-          'api --method') return "$POST" ;;
-          'pr comment') return 0 ;;
+          'api --method')
+            if [[ "$4" == repos/org/app/issues/17/comments ]]; then
+              [[ "$5" == -f && "$6" == "body=QuizForge autonomy bridge requested one retry of the failed jobs in run 42."* ]] || return 2
+              return "$COMMENT"
+            fi
+            return "$POST" ;;
           *) return 2 ;;
         esac
       }
@@ -232,8 +236,9 @@ test('bridge checks the live PR and attempt before retry or escalation, without 
     const result = spawnSync(bashExecutable(), ['-c', mock + script], { cwd: dir, encoding: 'utf8',
       env: { PATH: process.env.PATH, GITHUB_EVENT_PATH: 'event', GITHUB_OUTPUT: 'outputs',
         GITHUB_REPOSITORY: 'org/app', REPOSITORY: 'org/app', PR_NUMBER: '17', RUN_ID: '42',
-        PR: JSON.stringify(livePr), RUN: JSON.stringify(liveRun), POST: String(post) } })
-    assert.equal(result.status, post, result.stderr)
+        PR: JSON.stringify(livePr), RUN: JSON.stringify(liveRun), POST: String(post), COMMENT: String(comment) } })
+    assert.equal(result.status, post || comment, result.stderr)
+    if (comment) assert.match(result.stdout, /Retry submitted for run 42, but its PR comment could not be confirmed/)
     return { calls: fs.readFileSync(path.join(dir, 'calls'), 'utf8').trim().split('\n'), output: fs.readFileSync(path.join(dir, 'outputs'), 'utf8') }
   }
   assert.match(execute(scope).output, /current=true/)
@@ -247,7 +252,9 @@ test('bridge checks the live PR and attempt before retry or escalation, without 
     assert.match(execute(scope, pr, { ...run, ...patch }).output, /current=false/)
   }
   const post = 'api --method POST repos/org/app/actions/runs/42/rerun-failed-jobs'
-  assert.deepEqual(execute(submit).calls, [post, 'pr comment 17 --repo'])
+  const notify = 'api --method POST repos/org/app/issues/17/comments'
+  assert.deepEqual(execute(submit).calls, [post, notify])
+  assert.deepEqual(execute(submit, pr, run, 0, 1).calls, [post, notify])
   const uncertain = execute(submit, pr, { ...run, run_attempt: 2 }, 1)
   assert.deepEqual(uncertain.calls, [post, 'api repos/org/app/actions/runs/42 --jq {run_attempt,status,conclusion}'])
 })

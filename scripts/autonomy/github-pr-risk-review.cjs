@@ -10,6 +10,7 @@ const REPOSITORY = 'hamed-vasheghani/QuizForge-AI'
 const REPOSITORY_ID = 1307099196
 const OWNER_ID = 148009407
 const TARGET = 'main'
+const APPLICATION = 'application/production'
 const RULESET_ID = 21886458
 const REQUIRED_GATE = 'Required PR gate'
 const ACTIONS_APP_ID = 15368
@@ -66,10 +67,47 @@ const TRUSTED_WORKFLOW_BLOBS = Object.freeze({
   '.github/workflows/production-google-oauth-readiness.yml':'37cf7738a0264d748ce6c29800993822fb5c63a9',
   '.github/workflows/production-google-terraform-plan.yml':'e7b1f982e9dd6d59be2d700f2907bb45bbeebfe3',
   '.github/workflows/production-schema.yml':'012d05ed199d9af3f5572c14a674bd4ef513d719',
-  '.github/workflows/quizforge-autonomy-bridge.yml':'7df6b18356f061ea83ce2eec87d1b6653cefe227',
+  '.github/workflows/quizforge-autonomy-bridge.yml':'5069f8b792368f5d761d86337d257fb9b2a51cd7',
   '.github/workflows/security.yml':'826c236ab211865c0b20fb4f1f64a0df3b2592ec',
   '.github/workflows/terraform-aws.yml':'c55cc313a606310ec29c7d7911950c3b0cbf39ba',
   '.github/workflows/trusted-github-pr-verification.yml':'d0aab65860a72bb7ab61ac7f3dbaa903d48e81d0',
+})
+
+// Reviewed application/production inventory at 2200ed18739cd9135b546f999a0cfea86aaa00da.
+// This target supplies evidence only. The verifier always runs from protected main.
+const APPLICATION_WORKFLOW_BLOBS = Object.freeze({
+  '.github/workflows/authenticated-canary.yml':'1f9698af56663ee91b42609a470c0ea3aab3b94c',
+  '.github/workflows/aws-cognito-browser.yml':'41dac595c92cf816884a432aeed02d75d49c5e8f',
+  '.github/workflows/aws-domain.yml':'ec5f77f96bffd735909bbc3d86652e845d0bd909',
+  '.github/workflows/aws-frontend-staging.yml':'4ec09a13046614d4371651274af669042e1ea2e8',
+  '.github/workflows/aws-integrated-staging.yml':'eaaa7358c78b1b013e067064efc8e87210bc3f1c',
+  '.github/workflows/aws-lightsail-cleanup.yml':'5cbc8a60ae87ee2549f169cf26347ca7d2be91e7',
+  '.github/workflows/aws-lightsail-test.yml':'8b3c6a67ea05b231cd115a06fe07c474bd7b009d',
+  '.github/workflows/aws-production-inventory.yml':'00c65b9b9b1120065fc4df64459966fd542dee52',
+  '.github/workflows/aws-production.yml':'2cf38689c59101afbc2418a549cbdb5b360d05ab',
+  '.github/workflows/aws-rds-rehearsal.yml':'3847e669038e983a3d43f712ea4d41a0482b12ac',
+  '.github/workflows/aws-small-readiness.yml':'c8a6fa6268f21f9dbe600804f7a530b41fc4d0a6',
+  '.github/workflows/aws-staging.yml':'3d90134664f88f2824cea1f46e535cf9c1a2bef3',
+  '.github/workflows/backend-ecr.yml':'aceb6a3be7c60dd0690694bc3263bdac5c47d42d',
+  '.github/workflows/ci.yml':'b76df8adde153a2511a18b813b79aead02efef59',
+  '.github/workflows/cognito-application-backend-candidate-ci.yml':'8f05d284cc4628bdc4b457b085aa7bc3c961b1ac',
+  '.github/workflows/cognito-application-candidate-ci.yml':'42243e8b42edafbcacd395c0c54982ae4edc344b',
+  '.github/workflows/database-migrations.yml':'cda801884e569d475ccd2208636958f735869108',
+  '.github/workflows/deployment-smoke.yml':'2cb0edc9c20c4dd45324c3099205a64296487633',
+  '.github/workflows/desktop-preview.yml':'1ef26f2a1ee21e2406f2f8cc9bbc877db35e4ff4',
+  '.github/workflows/ecs-smoke.yml':'7508905daa27c393336d352dfb86464d6f19ffa4',
+  '.github/workflows/local-ai-enhanced-ab.yml':'bf909de9d1440d05fa6a241b83acba6a8974057c',
+  '.github/workflows/local-ai-model-ab.yml':'d06fa65ced928c38619467df1e3cc763424f0bba',
+  '.github/workflows/local-ai-preview-package.yml':'aa7036b8322b7ab7e0a2fd587be5b6ab466b92d3',
+  '.github/workflows/local-ai-product-acceptance.yml':'c8eaca1c8b25af299141b50076a1fc1c982d574d',
+  '.github/workflows/local-ai-tournament.yml':'dd0f269d5c978ac32125ad12aedbf5ff79454f41',
+  '.github/workflows/local-inference-validation.yml':'b840c94a1d6e09a8b2aaff3305bdb135db0d3a0f',
+  '.github/workflows/local-runtime-validation.yml':'82001baa892061194c25e69e53602033890c7497',
+  '.github/workflows/local-stack-integration.yml':'a902b50e91da43da22f3181e71707b8aa70d7a74',
+  '.github/workflows/mutation-testing.yml':'87fcae9e00b3f15c9b4d32055f33bc6df043b7d1',
+  '.github/workflows/quizforge-production-merge-signal.yml':'29558b2eafbbaf91a24675f0f88f569c80cd8f16',
+  '.github/workflows/security.yml':'826c236ab211865c0b20fb4f1f64a0df3b2592ec',
+  '.github/workflows/terraform-aws.yml':'c55cc313a606310ec29c7d7911950c3b0cbf39ba',
 })
 
 const TRUSTED_CODE_PATHS = Object.freeze([
@@ -218,18 +256,18 @@ async function readAllArray(path, read, {countFromResponse = false, expectedCoun
   return null
 }
 
-async function readWorkflowInventory(ref, read, pinned = true) {
+async function readWorkflowInventory(ref, read, pinned = true, inventory = TRUSTED_WORKFLOW_BLOBS) {
   const result = await read(API + '/contents/.github/workflows?ref=' + ref)
-  if (!Array.isArray(result) || result.length !== Object.keys(TRUSTED_WORKFLOW_BLOBS).length) return null
+  if (!Array.isArray(result) || result.length !== Object.keys(inventory).length) return null
   const observed = new Map()
   for (const file of result) {
     if (file?.type !== 'file' || !validRepoPath(file.path) ||
         !file.path.startsWith('.github/workflows/') || !SHA.test(file.sha ?? '') || observed.has(file.path)) return null
     observed.set(file.path,file.sha)
   }
-  const expectedPaths = Object.keys(TRUSTED_WORKFLOW_BLOBS).sort()
+  const expectedPaths = Object.keys(inventory).sort()
   if (JSON.stringify([...observed.keys()].sort()) !== JSON.stringify(expectedPaths)) return null
-  for (const [path,expectedSha] of Object.entries(TRUSTED_WORKFLOW_BLOBS)) {
+  for (const [path,expectedSha] of Object.entries(inventory)) {
     if (pinned && observed.get(path) !== expectedSha) return null
   }
   return observed
@@ -237,9 +275,9 @@ async function readWorkflowInventory(ref, read, pinned = true) {
 
 async function readTrustedCode(baseSha, headSha, read) {
   const rows = await Promise.all(TRUSTED_CODE_PATHS.map(async path => {
+    const trusted = read(API + '/contents/' + path + '?ref=' + baseSha)
     const [baseFile,headFile] = await Promise.all([
-      read(API + '/contents/' + path + '?ref=' + baseSha),
-      read(API + '/contents/' + path + '?ref=' + headSha),
+      trusted, baseSha === headSha ? trusted : read(API + '/contents/' + path + '?ref=' + headSha),
     ])
     if (baseFile?.type !== 'file' || headFile?.type !== 'file' ||
         !SHA.test(baseFile.sha ?? '') || !SHA.test(headFile.sha ?? '')) return null
@@ -250,9 +288,9 @@ async function readTrustedCode(baseSha, headSha, read) {
 
 // A changed blob is evidence of work requiring manual inspection, never a new
 // trust anchor. Reject unreported changes, additions, deletions and renames.
-function reconcileProtected(files, workflows, code, manual) {
+function reconcileProtected(files, workflows, code, manual, inventory) {
   const tracked = new Map(code.map(row => [row.path,row]))
-  for (const [path,head] of workflows) tracked.set(path,{path,base:TRUSTED_WORKFLOW_BLOBS[path],head})
+  for (const [path,head] of workflows) tracked.set(path,{path,base:inventory[path],head})
   const byName = new Map(files.map(file => [file.filename,file]))
   for (const file of files) {
     if ((file.filename.startsWith('.github/workflows/') && !tracked.has(file.filename)) ||
@@ -460,7 +498,45 @@ function validComment(comment) {
     Number.isFinite(Date.parse(comment.updated_at))
 }
 
-async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = false, recheck = false, requireQueue = false } = {}) {
+// application/production uses classic protection. Never infer its gate from
+// main's ruleset, and stop if any additional effective rules need assessment.
+async function applicationProtection(read) {
+  const ref = encodeURIComponent(APPLICATION)
+  const [branch,protection,effective] = await Promise.all([
+    read(API + '/branches/' + ref),
+    read(API + '/branches/' + ref + '/protection'),
+    read(API + '/rules/branches/' + ref),
+  ])
+  const summary = branch?.protection?.required_status_checks
+  const status = protection?.required_status_checks
+  const reviews = protection?.required_pull_request_reviews
+  const bypass = reviews?.bypass_pull_request_allowances
+  const gate = [{context:REQUIRED_GATE,app_id:ACTIONS_APP_ID}]
+  if (branch?.name !== APPLICATION || branch.protected !== true || !SHA.test(branch.commit?.sha ?? '') ||
+      branch.protection?.enabled !== true || summary?.enforcement_level !== 'everyone' ||
+      !isDeepStrictEqual(summary.checks,gate) || !isDeepStrictEqual(status?.checks,gate) ||
+      !isDeepStrictEqual(status.contexts,[REQUIRED_GATE]) || status.strict !== true ||
+      protection.enforce_admins?.enabled !== true || protection.allow_force_pushes?.enabled !== false ||
+      protection.allow_deletions?.enabled !== false || !isDeepStrictEqual(effective,[]) ||
+      !Number.isSafeInteger(reviews?.required_approving_review_count) || reviews.required_approving_review_count < 0 ||
+      (bypass !== undefined && !isDeepStrictEqual(bypass,{users:[],teams:[],apps:[]}))) return null
+  return {
+    baseSha:branch.commit.sha, requiredApprovals:reviews.required_approving_review_count,
+    requiredChecks:[{context:REQUIRED_GATE,integration_id:ACTIONS_APP_ID}],
+    protectionSha256:sha256(JSON.stringify([branch.protection,protection,effective])),
+  }
+}
+
+function associatedCandidates(prs,sha,disposition) {
+  return prs.filter(pr => pr?.state === 'open' &&
+    (pr.base?.ref === TARGET || (disposition && pr.base?.ref === APPLICATION)) &&
+    pr.head?.sha === sha && pr.head?.repo?.id === REPOSITORY_ID &&
+    pr.base?.repo?.id === REPOSITORY_ID && Number.isSafeInteger(pr.number) && pr.number > 0)
+}
+
+async function snapshot(prNumber, read, expectedRequiredRunId, {
+  disposition = false, recheck = false, requireQueue = false, target = TARGET,
+} = {}) {
   // Only the first reporting pass exposes a fixed diagnostic. A failed recheck
   // still indicates drift, and strict callers keep their original denial.
   function invalid(reason) {
@@ -486,12 +562,18 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
     if (!manual || !prSettingVisible) return invalid('auto_merge_evidence_invalid')
     manual.add('owner_auto_merge_check')
   } else if (repo.allow_auto_merge !== false) return invalid('auto_merge_evidence_invalid')
-  const baseSha = main?.commit?.sha
+  const application = target === APPLICATION
+  if (application && (!disposition || requireQueue)) return invalid('application_report_only')
+  const app = application ? await applicationProtection(read) : null
+  if (application && !app) return invalid('application_protection_invalid')
+  if (application) manual.add('application_review')
+  const trustedSha = main?.commit?.sha
+  const baseSha = application ? app.baseSha : trustedSha
   const headSha = pr?.head?.sha
-  if (main?.protected !== true || !SHA.test(baseSha ?? '') || !SHA.test(headSha ?? '') ||
+  if (main?.protected !== true || !SHA.test(trustedSha ?? '') || !SHA.test(headSha ?? '') ||
       pr?.number !== prNumber || pr.state !== 'open' || pr.draft !== false || pr.merged !== false ||
       pr.mergeable !== true || pr.mergeable_state !== 'clean' ||
-      pr.base?.ref !== TARGET || pr.base?.repo?.id !== REPOSITORY_ID || pr.base?.sha !== baseSha ||
+      pr.base?.ref !== target || pr.base?.repo?.id !== REPOSITORY_ID || pr.base?.sha !== baseSha ||
       pr.head?.repo?.id !== REPOSITORY_ID || !Number.isSafeInteger(pr.changed_files) ||
       pr.changed_files < 1 || pr.changed_files > MAX_FILES || !Number.isSafeInteger(pr.user?.id)) {
     return invalid('pull_request_evidence_invalid')
@@ -501,14 +583,16 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
   const effectiveRulesSha256 = checkEffectiveRules(effectiveRules,ruleset,requireQueue)
   if (!effectiveRulesSha256) return invalid('effective_rules_evidence_invalid')
   if (classicProtection?.__httpStatus !== 404) return invalid('classic_protection_evidence_invalid')
+  const inventory = application ? APPLICATION_WORKFLOW_BLOBS : TRUSTED_WORKFLOW_BLOBS
+  if (application && !await readWorkflowInventory(trustedSha,read)) return invalid('workflow_inventory_invalid')
   const [filesRaw,reviews,comments,discussion,checkRuns,workflowBase,workflowHead,codeRows] = await Promise.all([
     readAllArray('/pulls/' + prNumber + '/files',read,{expectedCount:pr.changed_files}),
     readAllArray('/pulls/' + prNumber + '/reviews',read),
     readAllArray('/pulls/' + prNumber + '/comments',read),
     readAllArray('/issues/' + prNumber + '/comments',read),
     readAllArray('/commits/' + headSha + '/check-runs',read,{countFromResponse:true,itemKey:'check_runs'}),
-    readWorkflowInventory(baseSha,read),readWorkflowInventory(headSha,read,!disposition),
-    readTrustedCode(baseSha,headSha,read),
+    readWorkflowInventory(baseSha,read,true,inventory),readWorkflowInventory(headSha,read,!disposition,inventory),
+    readTrustedCode(trustedSha,application ? trustedSha : headSha,read),
   ])
   if (!workflowBase || !workflowHead) return invalid('workflow_inventory_invalid')
   if (!codeRows) return invalid('verifier_inventory_invalid')
@@ -516,8 +600,8 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
   if (!fileSet) return invalid('diff_evidence_invalid')
   if (requireQueue && ['additions','deletions'].some(field =>
     pr[field] !== filesRaw.reduce((sum,file) => sum + file[field],0))) return invalid('diff_evidence_invalid')
-  if (!reconcileProtected(fileSet.files,workflowHead,codeRows,manual)) return invalid('protected_diff_inconsistent')
-  const reviewEvidence = verifyReviews(reviews,pr,headSha,rules.requiredApprovals,manual)
+  if (!reconcileProtected(fileSet.files,workflowHead,codeRows,manual,inventory)) return invalid('protected_diff_inconsistent')
+  const reviewEvidence = verifyReviews(reviews,pr,headSha,(app ?? rules).requiredApprovals,manual)
   if (!reviewEvidence) return invalid('review_evidence_invalid')
   // REST does not prove resolution. Preserve every discussion for independent
   // thread review, even if its author is a bot. Never mark it resolved here.
@@ -533,7 +617,7 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
 
   if (!checkRuns) return invalid('required_check_evidence_invalid')
   const checks = []
-  for (const required of rules.requiredChecks) {
+  for (const required of (app ?? rules).requiredChecks) {
     if (typeof required?.context !== 'string' || !Number.isSafeInteger(required.integration_id)) {
       return invalid('required_check_evidence_invalid')
     }
@@ -559,10 +643,12 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
     // agree with it but is not required to be populated.
     readAllArray('/commits/' + headSha + '/pulls',read),
   ])
+  if (disposition && (associatedCandidates(associatedPrs ?? [],headSha,true).length !== 1 ||
+      run?.pull_requests?.length > 1)) return invalid('trigger_pr_association_ambiguous')
   const associatedByCommit = associatedPrs?.some(item =>
     item?.number === prNumber && item.state === 'open' &&
     item.head?.repo?.id === REPOSITORY_ID && item.head?.sha === headSha &&
-    item.base?.repo?.id === REPOSITORY_ID && item.base?.ref === TARGET && item.base?.sha === baseSha)
+    item.base?.repo?.id === REPOSITORY_ID && item.base?.ref === target && item.base?.sha === baseSha)
   const runAssociations = run?.pull_requests
   if (requireQueue && (!Number.isSafeInteger(run?.check_suite_id) || run.check_suite_id < 1 ||
       !exactRequiredGate({total_count:checkRuns.length,check_runs:checkRuns},
@@ -577,7 +663,7 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
         Number.isSafeInteger(item.base?.repo?.id) && typeof item.base?.ref === 'string' &&
         SHA.test(item.base?.sha ?? '')) && runAssociations.some(item =>
           item.number === prNumber && item.head.repo.id === REPOSITORY_ID && item.head.sha === headSha &&
-          item.base.repo.id === REPOSITORY_ID && item.base.ref === TARGET && item.base.sha === baseSha))))
+          item.base.repo.id === REPOSITORY_ID && item.base.ref === target && item.base.sha === baseSha))))
   if (run?.id !== gateRunId || run.workflow_id !== CI_WORKFLOW_ID ||
       run.path !== '.github/workflows/ci.yml' || run.event !== 'pull_request' ||
       run.head_sha !== headSha || run.status !== 'completed' || run.conclusion !== 'success' ||
@@ -585,13 +671,17 @@ async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = f
       (expectedRequiredRunId !== undefined && gateRunId !== expectedRequiredRunId)) {
     return invalid('required_run_evidence_invalid')
   }
-  const risk = classifyRisk(fileSet.files)
+  // Production changes always require manual review of every changed path.
+  const risk = application
+    ? {risk:'high_risk',highRiskPaths:fileSet.files.map(file => file.filename)}
+    : classifyRisk(fileSet.files)
   if (manual && risk.risk === 'high_risk') manual.add('protected_change')
   return {
     repositoryId:REPOSITORY_ID,ownerId:OWNER_ID,prNumber,headSha,baseSha,
     diffSha256:fileSet.diffSha256,changedFiles:fileSet.files.length,diffBytes:fileSet.diffBytes,
     risk,reviewEvidence,reviewEvidenceSha256:sha256(JSON.stringify(reviews)),
     rulesetSha256:rules.rulesetSha256,effectiveRulesSha256,checks,workflowRunId:gateRunId,
+    ...(application ? {target,trustedSha,protectionSha256:app.protectionSha256} : {}),
     ...(requireQueue ? {checkSuiteId:run.check_suite_id} : {}),
     reviewThreads:comments.length ? 'resolution_unknown' : 'none_reported_by_rest',
     ...(manual ? {
@@ -667,14 +757,15 @@ async function inspectRun(options,disposition,expected) {
     }
     const associatedPrs = await readAllArray('/commits/' + triggerRun.head_sha + '/pulls',read)
     if (!associatedPrs) return blocked('trigger_pr_association_unavailable')
-    const candidates = associatedPrs.filter(pr => pr?.state === 'open' && pr.base?.ref === TARGET &&
-      pr.head?.sha === triggerRun.head_sha && pr.head?.repo?.id === REPOSITORY_ID &&
-      pr.base?.repo?.id === REPOSITORY_ID && Number.isSafeInteger(pr.number) && pr.number > 0)
+    const candidates = associatedCandidates(associatedPrs,triggerRun.head_sha,disposition)
     if (candidates.length !== 1) return blocked('trigger_pr_association_ambiguous')
     const prNumber = candidates[0].number
-    const mode = {disposition,requireQueue:!!expected}
+    const mode = {disposition,requireQueue:!!expected,target:candidates[0].base.ref}
     const first = await snapshot(prNumber,read,options.workflowRunId,mode)
     if (!first) return blocked('evidence_missing_stale_or_untrusted')
+    if (disposition && (first.headSha !== triggerRun.head_sha || first.baseSha !== candidates[0].base.sha)) {
+      return blocked('trigger_pr_revision_changed')
+    }
     if (expected && (prNumber !== expected.prNumber || first.headSha !== expected.headSha ||
         first.headSha !== triggerRun.head_sha || first.baseSha !== expected.baseSha ||
         first.diffSha256 !== expected.diffSha256 || first.checkSuiteId !== triggerRun.check_suite_id)) {
@@ -698,6 +789,7 @@ async function inspectRun(options,disposition,expected) {
     if (disposition && first.manualChecks.length && first.risk.risk !== 'unknown') {
       return Object.freeze({status:'MANUAL_REVIEW_REQUIRED',mergeAuthorized:false,
         reason:'independent_review_required',manualChecks:first.manualChecks,
+        ...(first.target === APPLICATION ? {target:APPLICATION,trustedSha:first.trustedSha} : {}),
         repositoryId:REPOSITORY_ID,prNumber,headSha:first.headSha,baseSha:first.baseSha,
         diffSha256:first.diffSha256,risk:first.risk,triggerWorkflowRunId:options.workflowRunId})
     }
@@ -721,5 +813,5 @@ async function inspectRun(options,disposition,expected) {
 module.exports = {
   inspectGithubPrRiskReview, inspectGithubWorkflowRunRiskReview, inspectWorkflowDisposition, inspectLowRiskPreflight,
   digestReviewedFiles, classifyRisk, WORKFLOW_EFFECT_RULES,
-  TRUSTED_WORKFLOW_BLOBS, TRUSTED_CODE_PATHS,
+  TRUSTED_WORKFLOW_BLOBS, APPLICATION_WORKFLOW_BLOBS, TRUSTED_CODE_PATHS,
 }

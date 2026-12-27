@@ -8,7 +8,7 @@ const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const {
   inspectGithubPrRiskReview, inspectGithubWorkflowRunRiskReview, inspectWorkflowDisposition,
-  classifyRisk, TRUSTED_WORKFLOW_BLOBS, inspectLowRiskPreflight, digestReviewedFiles,
+  classifyRisk, TRUSTED_WORKFLOW_BLOBS, APPLICATION_WORKFLOW_BLOBS, inspectLowRiskPreflight, digestReviewedFiles,
 } = require('../github-pr-risk-review.cjs')
 const { runTrustedGithubVerifier, reportOutcome } = require('../run-trusted-github-verifier.cjs')
 
@@ -261,6 +261,20 @@ test('trusted workflow_run entry point binds the event to a default-branch check
     assert.equal(JSON.stringify(result).includes(testToken),false)
     assert.equal(reportOutcome(result,false,assert.fail),0)
     assert.equal(reportOutcome({...result,manualChecks:['owner_bypass_check']},true,assert.fail),1)
+    read = applicationRead(checkedOutSha)
+    const application = await runVerifierWithEnvironment(env,testToken)
+    assert.equal(application.target,'application/production')
+    assert.equal(application.trustedSha,checkedOutSha)
+    assert.equal(application.baseSha,appBase)
+    assert.equal(application.mergeAuthorized,false)
+    assert.equal(reportOutcome(application,true,() => {}),0)
+    assert.equal(reportOutcome(application,false,assert.fail),1)
+    for (const change of [{target:'main'},{trustedSha:null},{manualChecks:['protected_change']},
+      {status:'OBSERVATION_ONLY'}, {risk:'low_risk'}]) {
+      assert.equal(reportOutcome({...application,...change},true,assert.fail),1)
+    }
+    read = applicationRead(base)
+    assert.equal((await runVerifierWithEnvironment(env,testToken)).reason,'trusted_default_branch_revision_changed')
     read = autoMergeRead(undefined,null,data)
     const ownerCheck = await runVerifierWithEnvironment(env,testToken)
     assert.deepEqual(ownerCheck.manualChecks,['owner_auto_merge_check'])
@@ -377,6 +391,7 @@ test('privileged workflow is main-revision-only, read-only, and never executes P
   assert.match(workflow,/contents: read/)
   for (const trustedWorkflow of [
     '.github/workflows/ci.yml',
+    '.github/workflows/quizforge-autonomy-bridge.yml',
     '.github/workflows/trusted-github-pr-verification.yml',
   ]) {
     const sourcePath = path.join(__dirname,'../../../',trustedWorkflow)
@@ -437,6 +452,88 @@ function modified(filename) {
 const disposition = read => inspectWorkflowWithRead(read,gateRunId,testToken,inspectWorkflowDisposition)
 const workflow = '.github/workflows/ci.yml'
 const verifier = 'scripts/autonomy/github-pr-risk-review.cjs'
+
+const appBase = '9'.repeat(40)
+const appBranch = '/branches/application%2Fproduction'
+const appProtection = appBranch + '/protection'
+
+function applicationRead(mainSha = base, mutate = () => {}) {
+  const data = fixture([modified('AGENTS.md'),modified('desktop/package.json')])
+  data.setBase(mainSha)
+  data.setReviews([])
+  const checks = [{context:'Required PR gate',app_id:15368}]
+  const target = {ref:'application/production',sha:appBase,repo:{id:repositoryId}}
+  return async url => {
+    const path = url.slice(repoRoot.length).split('?')[0]
+    const ref = new URL(url).searchParams.get('ref')
+    let response
+    if (path === appBranch) response = {name:target.ref,protected:true,commit:{sha:appBase},
+      protection:{enabled:true,required_status_checks:{enforcement_level:'everyone',checks:structuredClone(checks)}}}
+    else if (path === appProtection) response = {
+      required_status_checks:{strict:true,checks:structuredClone(checks),contexts:['Required PR gate']},
+      required_pull_request_reviews:{required_approving_review_count:0},
+      enforce_admins:{enabled:true},allow_force_pushes:{enabled:false},allow_deletions:{enabled:false}}
+    else if (path === '/rules' + appBranch) response = []
+    else if (path === '/contents/.github/workflows' && [head,appBase].includes(ref)) {
+      response = Object.entries(APPLICATION_WORKFLOW_BLOBS).map(([path,sha]) => ({path,sha,type:'file'}))
+    } else {
+      if (path.startsWith('/contents/') && ref !== mainSha) throw new Error('untrusted verifier read')
+      response = await data.read(url)
+      if (path === '/pulls/' + prNumber) response.base = structuredClone(target)
+      if (path === '/commits/' + head + '/pulls') response[0].base = structuredClone(target)
+    }
+    mutate(path,response,ref)
+    return response
+  }
+}
+
+test('application advisory binds classic protection and independent main trust with no eligibility', async () => {
+  const result = await disposition(applicationRead())
+  assert.equal(result.status,'MANUAL_REVIEW_REQUIRED')
+  assert.equal(result.mergeAuthorized,false)
+  assert.deepEqual(result.manualChecks,['application_review','protected_change'])
+  assert.equal(result.baseSha,appBase)
+  assert.equal(result.trustedSha,base)
+  assert.equal(result.headSha,head)
+  assert.equal((await inspectWorkflowWithRead(applicationRead())).status,'UNVERIFIED')
+  assert.equal((await inspectWithRead(applicationRead())).status,'UNVERIFIED')
+  const preflight = () => inspectLowRiskPreflight({...pins,baseSha:appBase})
+  assert.equal((await inspectWorkflowWithRead(applicationRead(),gateRunId,testToken,preflight)).status,'UNVERIFIED')
+})
+
+test('application reports fail closed on weak protection, disputed association, inventory or revision drift', async () => {
+  for (const [endpoint,change] of [
+    [appBranch, row => { row.protected = false }],
+    [appBranch, row => { row.protection.required_status_checks.enforcement_level = 'non_admins' }],
+    [appProtection, row => { row.required_status_checks.strict = false }],
+    [appProtection, row => { row.required_status_checks.checks[0].app_id = 1 }],
+    [appProtection, row => { row.enforce_admins.enabled = false }],
+    [appProtection, row => { row.allow_force_pushes.enabled = true }],
+    [appProtection, row => { row.allow_deletions.enabled = true }],
+    [appProtection, row => { delete row.required_pull_request_reviews }],
+    [appProtection, row => { row.required_pull_request_reviews.required_approving_review_count = 1 }],
+    [appProtection, row => { row.required_pull_request_reviews.bypass_pull_request_allowances = {users:[1]} }],
+    ['/rules' + appBranch, rows => rows.push({type:'deletion'})],
+    ['/commits/' + head + '/pulls', rows => rows.push({...rows[0],base:{...rows[0].base,ref:'main'}})],
+    ['/pulls/' + prNumber, row => { row.base.sha = base }],
+    ['/commits/' + head + '/check-runs', row => { row.check_runs[0].conclusion = 'failure' }],
+    ['/branches/main', row => { row.protected = false }],
+    ...[head,appBase,base].map(sha => ['/contents/.github/workflows',(rows,ref) => {
+      if (sha === ref) rows[0].sha = 'f'.repeat(40)
+    }]),
+  ]) {
+    const result = await disposition(applicationRead(base,(path,value,ref) => {
+      if (path === endpoint) change(value,ref)
+    }))
+    assert.equal(result.status,'UNVERIFIED',String(change))
+    assert.equal(result.mergeAuthorized,false)
+  }
+  let reads = 0
+  const changed = await disposition(applicationRead(base,(path,value) => {
+    if (path === appProtection && ++reads === 2) value.required_conversation_resolution = {enabled:true}
+  }))
+  assert.equal(changed.reason,'state_changed_during_inspection')
+})
 
 // Same API evidence for the reporting path and the strict review APIs.
 function manualFixture(mutate = () => {}) {
