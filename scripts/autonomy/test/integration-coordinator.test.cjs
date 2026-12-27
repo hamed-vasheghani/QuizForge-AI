@@ -7,6 +7,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const automaticMerge = require('../automatic-merge-policy.cjs')
+const { verifyGuideIndex, verifyAuthorityRules, verifyAuthorityRegressions } = require('./agent-guide.cjs')
 const {
   activateStandingAutoMergePolicy, begin, blockTask, completeTask, createWorkflow, DEFAULT_CHECKPOINT, loadCheckpoint, recordApproval,
   recordAutomaticMergeAssessment,
@@ -345,10 +346,13 @@ test('complete_auto_merge rejects caller-supplied host objects and cannot start 
   }
 })
 
+test('Coordinator routes each workflow to a real guide without hard-coded PR numbers', verifyGuideIndex)
+test('standing eligibility, invocation proof and history-only authority are scoped independently', verifyAuthorityRules)
+test('policy checks accept reordered requirements and reject retroactive or unverified authority', verifyAuthorityRegressions)
+
 test('automatic-merge agent guidance keeps activation separate and all exact-head roles required', async () => {
   const root = path.resolve(__dirname, '../../..')
-  const [agents, developer, reviewer, qa, security, manager, release, policyDoc, liveProtocol, coordinatorCode, ciWorkflow] = await Promise.all([
-    fs.readFile(path.join(root, 'AGENTS.md'), 'utf8'),
+  const [developer, reviewer, qa, security, manager, release, policyDoc, liveProtocol, coordinatorCode, ciWorkflow] = await Promise.all([
     fs.readFile(path.join(root, '.codex/agents/developer.toml'), 'utf8'),
     fs.readFile(path.join(root, '.codex/agents/reviewer.toml'), 'utf8'),
     fs.readFile(path.join(root, '.codex/agents/qa.toml'), 'utf8'),
@@ -360,18 +364,11 @@ test('automatic-merge agent guidance keeps activation separate and all exact-hea
     fs.readFile(path.join(root, 'scripts/autonomy/integration-coordinator.cjs'), 'utf8'),
     fs.readFile(path.join(root, '.github/workflows/ci.yml'), 'utf8'),
   ])
-  for (const text of [agents, manager, policyDoc]) assert.match(text, /disabled by default|disabled/i)
-  assert.match(agents, /created after the recorded activation time/)
-  assert.match(agents, /does not provide an always-on agent runner/)
+  for (const text of [manager, policyDoc]) assert.match(text, /disabled by default|disabled/i)
   assert.match(reviewer, /material finding remains unresolved/)
   assert.match(qa, /exact current head/)
   assert.match(security, /exact final diff/)
   assert.match(manager, /not the policy-enabling PR or any PR created before activation/)
-  assert.match(agents, /Sourcery AI is optional supplementary review only/i)
-  assert.match(agents, /Before any merge decision, refresh live PR\/CI\/ruleset state/)
-  assert.match(agents, /A history-only resume instead re-fetches the pinned graph and scoped historical merge facts/)
-  assert.match(agents, /ordinary non-mutative continuation without replaying the old merge approval/)
-  assert.match(agents, /That history-only proof does not attest that user approval occurred and cannot authorize a new merge/)
   assert.match(manager, /Sourcery AI is optional supplementary review/i)
   assert.match(manager, /unresolved material correctness\/security concern blocks integration/i)
   assert.doesNotMatch(ciWorkflow, /sourcery/i)
@@ -387,7 +384,7 @@ test('automatic-merge agent guidance keeps activation separate and all exact-hea
   assert.match(policyDoc, /Required PR gate/)
   assert.match(policyDoc, /no bypass actors/)
   assert.match(policyDoc, /do not atomically prevent a concurrent retarget/)
-  for (const text of [agents, reviewer, qa, security, manager, liveProtocol]) {
+  for (const text of [reviewer, qa, security, manager, liveProtocol]) {
     assert.match(text, /active collaboration-tool record/)
     assert.match(text, /checkpoint[\s\S]*(?:proof|not sufficient|audit claim)/i)
   }

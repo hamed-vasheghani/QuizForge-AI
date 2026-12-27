@@ -8,6 +8,7 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const policy = require('../supervised-merge-policy.cjs')
 const orchestrator = require('../optimization-orchestrator.cjs')
+const { verifyManualRules } = require('./agent-guide.cjs')
 
 const repository = 'HamedGithubforwork/QuizForge-AI'
 const runId = 'pilot-supervised-test'
@@ -297,8 +298,7 @@ test('CLI persists supervised start, decision, status, and revocation on a dispo
 
 test('agent instructions keep Manual default and preserve all gates within supervised scope', async () => {
   const root = path.resolve(__dirname, '../../..')
-  const [agents, manager, operator] = await Promise.all([
-    fs.readFile(path.join(root, 'AGENTS.md'), 'utf8'),
+  const [manager, operator] = await Promise.all([
     fs.readFile(path.join(root, '.codex/agents/merge-manager.toml'), 'utf8'),
     fs.readFile(path.join(root, 'docs/autonomy/supervised-merge.md'), 'utf8'),
   ])
@@ -309,5 +309,5 @@ test('agent instructions keep Manual default and preserve all gates within super
   assert.match(manager, /never waives normal PR checks/i)
   assert.match(manager, /Required PR gate/i)
   assert.match(manager, /branch.protection|ruleset/i)
-  assert.match(agents, /three.concurrent|three or fewer/i)
+  verifyManualRules()
 })
