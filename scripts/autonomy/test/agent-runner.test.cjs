@@ -164,7 +164,7 @@ test('background supervisor resumes after a real worker exit without resetting t
   fs.mkdirSync(dir, { recursive: true })
   fs.mkdirSync(path.join(repo, 'backend'))
   fs.writeFileSync(path.join(repo, owner), 'import math\n')
-  for (const mod of ['agent-runner','agent-graph','candidate-checks','integration-coordinator',
+  for (const mod of ['continuation-source','continuation-worker','isolated-checks','agent-runner','agent-graph','candidate-checks','integration-coordinator',
     'automatic-merge-policy','trusted-integration-verifier']) {
     fs.copyFileSync(path.join(__dirname, '..', mod + '.cjs'), path.join(dir, mod + '.cjs'))
   }

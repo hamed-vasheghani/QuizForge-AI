@@ -521,6 +521,15 @@ test('integration coordinator source and tests trigger autonomy verification', (
     'scripts/autonomy/test/integration-coordinator.test.cjs',
     'scripts/autonomy/trusted-integration-verifier.cjs',
     'scripts/autonomy/test/trusted-integration-verifier.test.cjs',
+    'scripts/autonomy/continuation-worker.cjs',
+    'scripts/autonomy/continuation-source.cjs',
+    'scripts/autonomy/isolated-checks.cjs',
+    'scripts/autonomy/candidate-pr.cjs',
+    'scripts/autonomy/quizforge-watch@.service',
+    'scripts/autonomy/test/continuation-worker.test.cjs',
+    'scripts/autonomy/test/continuation-source.test.cjs',
+    'scripts/autonomy/test/isolated-checks.test.cjs',
+    'scripts/autonomy/test/candidate-pr.test.cjs',
     'scripts/autonomy/agent-runner.cjs',
     'scripts/autonomy/agent-graph.cjs',
     'scripts/autonomy/candidate-checks.cjs',
@@ -567,6 +576,13 @@ test('integration coordinator source and tests trigger autonomy verification', (
   assert.match(autonomyJob, /node --test .*scripts\/autonomy\/test\/work-checks\.test\.cjs/)
   assert.match(autonomyJob, /node --test scripts\/autonomy\/test\/optimization-orchestrator\.test\.cjs scripts\/autonomy\/test\/automatic-merge-policy\.test\.cjs scripts\/autonomy\/test\/integration-coordinator\.test\.cjs scripts\/autonomy\/test\/trusted-integration-verifier\.test\.cjs scripts\/autonomy\/test\/github-native-preflight\.test\.cjs scripts\/autonomy\/test\/github-pr-risk-review\.test\.cjs scripts\/autonomy\/test\/batch-task-queue\.test\.cjs scripts\/autonomy\/test\/checkpoint-history\.test\.cjs/,
     'autonomy CI must execute policy, coordinator, and verifier regression suites when classified relevant')
+  for (const file of coordinatorPaths.filter(p => /\/test\/(?:continuation-|isolated-checks|candidate-pr)/.test(p))) {
+    assert.ok(autonomyJob.includes(file), 'Missing runner suite: ' + file)
+  }
+  const isolation = fs.readFileSync(path.join(repositoryRoot, 'scripts/autonomy/isolated-checks.cjs'), 'utf8')
+  const pinnedImage = isolation.match(/node@sha256:[a-f0-9]{64}/)?.[0]
+  assert.ok(pinnedImage && autonomyJob.includes('docker pull ' + pinnedImage))
+  assert.ok(autonomyJob.includes("QUIZFORGE_ISOLATION_SMOKE: '1'"))
   assert.ok(autonomyJob.includes('node --test scripts/autonomy/test/agent-runner.test.cjs scripts/autonomy/test/candidate-checks.test.cjs scripts/autonomy/test/local-agent.test.cjs'))
 })
 

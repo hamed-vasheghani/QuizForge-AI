@@ -2,7 +2,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { inspectGithubNativePreflight } = require('../github-native-preflight.cjs')
-const root = 'https://api.github.com/repos/HamedGithubforwork/QuizForge-AI'
+const root = 'https://api.github.com/repos/hamed-vasheghani/QuizForge-AI'
 const head = 'a'.repeat(40)
 const base = 'b'.repeat(40)
 const prNumber = 999
@@ -14,7 +14,7 @@ function pageUrl(suffix, page) {
 }
 
 function fixture() {
-  const repo = { id:1307099196, owner:{id:148009407}, full_name:'HamedGithubforwork/QuizForge-AI',
+  const repo = { id:1307099196, owner:{id:148009407}, full_name:'hamed-vasheghani/QuizForge-AI',
     default_branch:'main', allow_auto_merge:false }
   const pr = { number:prNumber,state:'open',draft:false,merged:false,mergeable:true,
     head:{sha:head,repo:{id:repo.id}},base:{ref:'main',sha:base,repo:{id:repo.id}} }
@@ -30,7 +30,7 @@ function fixture() {
   }
   const gate = { id:77,name:'Required PR gate',head_sha:head,status:'completed',
     conclusion:'success',app:{id:15368},check_suite:{id:111},
-    details_url:'https://github.com/HamedGithubforwork/QuizForge-AI/actions/runs/'+runId+'/job/3' }
+    details_url:'https://github.com/hamed-vasheghani/QuizForge-AI/actions/runs/'+runId+'/job/3' }
   const checks = { total_count:1,check_runs:[gate] }
   const association = [{number:prNumber,head:{sha:head},base:{ref:'main',repo:{id:repo.id}}}]
   const run = {id:runId,workflow_id:330113334,path:ciWorkflowPath,
@@ -68,6 +68,8 @@ test('successful GitHub preflight is never automatic merge authority',async()=>{
 })
 const cases = [
   ['repository identity', f=>f.repo.id=9,'repository_identity_or_settings_mismatch'],
+  ['former repository name', f=>f.repo.full_name='HamedGithubforwork/QuizForge-AI','repository_identity_or_settings_mismatch'],
+  ['former gate owner', f=>f.gate.details_url=f.gate.details_url.replace('hamed-vasheghani','HamedGithubforwork'),'required_gate_unverified'],
   ['auto-merge turned on', f=>f.repo.allow_auto_merge=true,'repository_identity_or_settings_mismatch'],
   ['retargeted PR', f=>f.pr.base.ref='release','pr_head_base_or_scope_unverified'],
   ['outdated base', f=>f.pr.base.sha='c'.repeat(40),'pr_head_base_or_scope_unverified'],
