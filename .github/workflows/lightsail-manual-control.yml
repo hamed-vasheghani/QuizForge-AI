@@ -12,8 +12,8 @@ on:
         description: "Stop makes the main website and API unavailable; start brings the host back. Stopped Lightsail instances still incur charges."
         type: choice
         required: true
-        default: stop
-        options: [stop, start]
+        default: select-operation
+        options: [select-operation, stop, start]
 
 permissions:
   contents: read
@@ -39,7 +39,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI'
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1 &&
+      (inputs.operation == 'stop' || inputs.operation == 'start')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

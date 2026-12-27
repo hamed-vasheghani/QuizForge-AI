@@ -6,9 +6,11 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.production.lightsail import provision_native_client as registration
+from scripts.production.lightsail.test_manual_dispatch import TRUSTED
 from scripts.production.lightsail.test_native_auth_readiness import FakeSTS, FakeCognito, POOL, WEB, NATIVE, NAME
 
 POLICY = {'UserPoolId': POOL, 'ClientName': NAME, 'GenerateSecret': False}
+CONFIRMED = {**TRUSTED, 'REGISTRATION_CONFIRMATION': 'register-reviewed-desktop-client'}
 
 class WritableCognito(FakeCognito):
     def __init__(self):
@@ -84,13 +86,10 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(len(cognito.writes), 1)
 
     def test_main_preserves_uncertain_status_without_service_details(self):
-        env = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': 'refs/heads/main',
-               'GITHUB_REPOSITORY': 'HamedGithubforwork/QuizForge-AI', 'GITHUB_RUN_ATTEMPT': '1',
-               'REGISTRATION_CONFIRMATION': registration.CONFIRMATION}
         def uncertain(sts, cognito, report):
             report.update(create_attempted=True, changes_performed='unknown')
             raise RuntimeError('private service details')
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict('os.environ', env, clear=True), \
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict('os.environ', CONFIRMED, clear=True), \
              mock.patch.object(registration, 'RESULT', Path(folder) / 'summary.json'), \
              mock.patch.object(registration.readiness, 'source_commit', return_value='a' * 40), \
              mock.patch.object(registration.subprocess, 'run', return_value=mock.Mock(stdout='a' * 40)), \
@@ -104,8 +103,38 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(client.call_args.kwargs['config'].retries['total_max_attempts'], 1)
 
     def test_dispatch_guard_prevents_cloud_calls(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict('os.environ', {}, clear=True), \
+        invalid = {
+            'GITHUB_EVENT_NAME': ('push', 'pull_request'),
+            'GITHUB_REF': ('refs/heads/other', 'refs/tags/main'),
+            'GITHUB_REPOSITORY': ('HamedGithubforwork/QuizForge-AI', 'fork/QuizForge-AI'),
+            'GITHUB_REPOSITORY_ID': ('1307099197',),
+            'GITHUB_RUN_ATTEMPT': ('2',),
+            'REGISTRATION_CONFIRMATION': ('', 'register-other-client', registration.CONFIRMATION.upper()),
+        }
+        with tempfile.TemporaryDirectory() as folder, \
              mock.patch.object(registration, 'RESULT', Path(folder) / 'summary.json'), \
+             mock.patch.object(registration.readiness, 'source_commit') as source, \
+             mock.patch.object(registration.subprocess, 'run') as checkout, \
+             mock.patch.object(registration.boto3, 'client') as client, mock.patch('builtins.print'):
+            for key, values in invalid.items():
+                for value in (None, *values):
+                    env = CONFIRMED.copy()
+                    if value is None:
+                        del env[key]
+                    else:
+                        env[key] = value
+                    with self.subTest(key=key, value=value), mock.patch.dict('os.environ', env, clear=True):
+                        self.assertEqual(registration.main(), 1)
+                        source.assert_not_called()
+                        checkout.assert_not_called()
+                        client.assert_not_called()
+                        self.assertFalse(json.loads(registration.RESULT.read_text())['changes_performed'])
+
+    def test_wrong_policy_checkout_prevents_cloud_calls(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict('os.environ', CONFIRMED, clear=True), \
+             mock.patch.object(registration, 'RESULT', Path(folder) / 'summary.json'), \
+             mock.patch.object(registration.readiness, 'source_commit', return_value='a' * 40), \
+             mock.patch.object(registration.subprocess, 'run', return_value=mock.Mock(stdout='b' * 40)), \
              mock.patch.object(registration.boto3, 'client') as client, mock.patch('builtins.print'):
             self.assertEqual(registration.main(), 1)
             client.assert_not_called()

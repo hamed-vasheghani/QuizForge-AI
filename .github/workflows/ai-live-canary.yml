@@ -25,9 +25,12 @@ jobs:
     steps:
       - name: Check that the live test key is available without displaying it
         if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+          github.repository_id == '1307099196' &&
           github.run_attempt == 1 &&
-          ((github.event_name == 'workflow_dispatch' && inputs.run_live) ||
-           (github.event_name == 'push' && github.event.head_commit.message == 'test: run the approved single AI canary (2026-09-21)'))
+          inputs.run_live == true
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
@@ -60,9 +63,12 @@ jobs:
         run: sudo --preserve-env=GITHUB_ACTIONS,GITHUB_SHA,GITHUB_RUN_ATTEMPT,RUNNER_TEMP /tmp/quizforge-canary-venv/bin/python scripts/production/ai_canary.py --simulate --application "$GITHUB_WORKSPACE/application-candidate" --output "$GITHUB_WORKSPACE/canary-results/simulated.json"
       - name: Run the approved single live attempt
         if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+          github.repository_id == '1307099196' &&
           github.run_attempt == 1 &&
-          ((github.event_name == 'workflow_dispatch' && inputs.run_live) ||
-           (github.event_name == 'push' && github.event.head_commit.message == 'test: run the approved single AI canary (2026-09-21)'))
+          inputs.run_live == true
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: sudo --preserve-env=GITHUB_ACTIONS,GITHUB_SHA,GITHUB_RUN_ATTEMPT,RUNNER_TEMP,OPENAI_API_KEY /tmp/quizforge-canary-venv/bin/python scripts/production/ai_canary.py --application "$GITHUB_WORKSPACE/application-candidate" --output "$GITHUB_WORKSPACE/canary-results/live.json"

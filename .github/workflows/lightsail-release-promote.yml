@@ -6,6 +6,8 @@ on:
       - ".github/workflows/lightsail-release-promote.yml"
       - "scripts/production/lightsail/promote_release.py"
       - "scripts/production/lightsail/test_promote_release.py"
+      - "scripts/production/lightsail/manual_dispatch.py"
+      - "scripts/production/lightsail/test_manual_dispatch.py"
       - "scripts/production/lightsail/refresh_backup_runtime.py"
       - "scripts/production/lightsail/test_refresh_backup_runtime.py"
       - "scripts/production/lightsail/test_remote_stdin.py"
@@ -49,6 +51,7 @@ jobs:
 
       - name: Validate promotion controller
         run: |
+          python -m unittest scripts.production.lightsail.test_manual_dispatch -v
           python -m py_compile             scripts/production/lightsail/promote_release.py             scripts/production/lightsail/stage_release.py
           python -m unittest scripts.production.lightsail.test_promote_release scripts.production.lightsail.test_remote_stdin scripts.production.lightsail.test_refresh_backup_runtime scripts.production.lightsail.test_desktop_activation -v
 
@@ -80,7 +83,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI' &&
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
       github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 55

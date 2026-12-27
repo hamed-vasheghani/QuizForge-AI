@@ -16,6 +16,8 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
+from scripts.production.lightsail.manual_dispatch import require_manual_dispatch
+
 REGION = "ca-central-1"
 POOL_NAME = "quizforge-production-lightsail"
 CLIENT_NAME = "quizforge-production-pkce"
@@ -157,13 +159,9 @@ def main() -> int:
         "application_changed": False,
     }
     try:
-        if (
-            os.environ.get("GITHUB_EVENT_NAME") != "push"
-            or os.environ.get("GITHUB_REF") != "refs/heads/main"
-            or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
-            or os.environ.get("GITHUB_REPOSITORY") != "HamedGithubforwork/QuizForge-AI"
-        ):
-            raise ValueError("Live hosted-UI styling requires the first trusted main-branch push")
+        require_manual_dispatch()
+        if os.environ.get("STYLE_CONFIRMATION") != "apply-cognito-style":
+            raise ValueError("Production styling requires explicit confirmation")
 
         css = validate_css(CSS_PATH.read_text(encoding="utf-8"))
         cognito = boto3.client("cognito-idp", region_name=REGION)

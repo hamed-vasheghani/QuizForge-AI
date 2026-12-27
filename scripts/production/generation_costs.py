@@ -1,6 +1,6 @@
 """Conservative standard-tier model costs, in integer nano-USD (1 USD = 1e9).
 
-Reviewed 2026-09-21 against the official model/pricing pages; see the cost-control
+Reviewed 2026-12-18 for the default 30-minute prompt cache. See the cost-control
 runbook. Reserve the entire documented context window: no tokenizer heuristic
 or extra remote token-count call can under-reserve input/schema/hidden overhead.
 Settlement still uses the higher cache-write rate, even for uncached/cache-hit
@@ -10,8 +10,8 @@ from decimal import Decimal, InvalidOperation
 import json
 
 MODEL = "gpt-5.6-luna"
-PRICING_KEY = "gpt-5.6-luna-standard-2026-09-21"
-PRICING_VALID_UNTIL = "2026-10-21"
+PRICING_KEY = "gpt-5.6-luna-standard-2026-12-18"
+PRICING_VALID_UNTIL = "2027-01-17"
 CONTEXT_TOKENS = 1_050_000
 LONG_CONTEXT_THRESHOLD = 272_000
 MAX_OUTPUT_TOKENS = 8192

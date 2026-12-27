@@ -32,6 +32,7 @@ from scripts.production.lightsail.host_control import (
     scp_command,
     ssh_command,
 )
+from scripts.production.lightsail.manual_dispatch import require_manual_dispatch
 from scripts.production.lightsail.stage_release import (
     validate_manifest,
 )
@@ -359,6 +360,7 @@ def write_report(
 
 
 def main() -> int:
+    require_manual_dispatch()
     if len(os.sys.argv) != 4:
         print(
             "usage: promote_release.py BUNDLE MANIFEST PINS",
@@ -402,7 +404,7 @@ def main() -> int:
     tempdir: Path | None = None
 
     try:
-        inspection = os.environ.get("QF_PROMOTION_INSPECT_ONLY", "false")
+        inspection = os.environ.get("QF_PROMOTION_INSPECT_ONLY")
         if inspection not in ("true", "false"):
             raise ValueError("Invalid inspection mode")
         report["inspection_only"] = inspection == "true"

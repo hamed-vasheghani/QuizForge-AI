@@ -7,10 +7,12 @@ back up live data, or replace the separate production deployment requirements.
 
 ## What is recovered
 
-One PostgreSQL repeatable-read snapshot contains all six current application and
-billing tables: users (including accounts without history), every legacy/Cognito
-identity mapping, all quiz-history fields, enrollment challenges, model policy,
-and daily/monthly usage counters. PostgreSQL's original JSON numeric precision
+One PostgreSQL repeatable-read snapshot covers the 13 tables listed in
+`lightsail_backup.TABLES`. They include users (including accounts without
+history), legacy and Cognito identity mappings, quiz history, decks, cards,
+review logs, notification preferences, push subscriptions, delivery records,
+enrollment challenges, model policy, usage counters and reservations.
+PostgreSQL's original JSON numeric precision
 and timestamps are preserved. A full content digest and a schema/security
 fingerprint accompany the encrypted records. Unknown tables, privileged runtime
 roles, schema drift, more than 10,000 rows in any table, or a serialized snapshot
@@ -85,7 +87,9 @@ exits. No automatic schedule is installed.
    certificate and the same database/owner names. Run `restore --key-file ...
    --archive ...` for the dry-run. Use `--commit --expected-sha256 <export-digest>`
    only on this isolated target after checking the dry-run.
-7. Validate real account login/linking and preserved history through the exact
+7. Complete the [deletion acceptance check](#deletion-acceptance-check) before
+   allowing account access, application traffic or notification delivery.
+8. Validate real account login/linking and preserved history through the exact
    application candidate. Keep writers and model spend disabled until recovery,
    usage reconciliation and final-domain canary checks pass. Promote the recovered
    host only through the separate deployment procedure.
@@ -94,6 +98,45 @@ The source/restore DNS names are deliberately distinct. Verify they resolve to
 different isolated hosts and that the recovery database has no application
 traffic; the CLI cannot establish network separation from DNS names alone. It
 never cleans, replaces or creates a database and cannot restore in place.
+
+## Deletion acceptance check
+
+**Block release until this check passes.** A backup can be authentic and
+reconcile exactly while restoring a quiz or account deleted after the snapshot.
+The restore tool does not replay those deletions. Keep the target isolated,
+including sign-in, account linking, background jobs, notifications and model
+spending, while checking the recovered data.
+
+1. Obtain a trusted deletion record maintained independently of the backup and
+   recovered database. Verify its integrity and continuous coverage from the
+   snapshot boundary through the final cutover. Include overlapping requests
+   when the exact boundary is uncertain. Account for requests received during
+   recovery and repeat the comparison immediately before reopening.
+2. In the restricted recovery environment, match each deletion to the correct
+   internal account and any linked legacy and Cognito identities. For a deleted
+   quiz, confirm no restored history row matches the owner and quiz ID and
+   that the quiz has not reappeared under a different owner.
+   For a deleted account, verify that the account, identity mappings, history,
+   study data and notification records are absent. Check for orphaned references
+   that could restore access or resume deliveries. Check the external identity
+   provider separately.
+   Confirm unrelated owners retain their own data and cannot see another
+   owner's history. Use read-only checks and keep source records private.
+3. Record the recovery receipt reference, covered interval, aggregate counts,
+   unresolved count, reviewer and decision. Keep raw identifiers, account
+   references, quiz content, email addresses, tokens and query results out of
+   run logs, artifacts and release evidence. Retain any sensitive mapping only
+   in the protected independent record.
+4. Require an independent reviewer to confirm complete coverage and zero
+   unresolved cases. Missing or ambiguous records, gaps, unexpected matches
+   or failed ownership checks **keep the target isolated**. Escalate for a
+   separately authorized recovery decision and repeat the check before release.
+
+The disposable PostgreSQL rehearsal in `test_lightsail_backup.py` compares
+encrypted snapshots taken before and after a synthetic owner deletes a quiz.
+Both reconcile, but the older copy makes the quiz visible to its owner again.
+The other owner's history stays isolated. Production acceptance still requires
+the independent record and an account-level review.
 
 ## Scheduled-job preparation
 

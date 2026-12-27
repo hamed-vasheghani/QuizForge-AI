@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -21,6 +22,33 @@ def synthetic_snapshot():
              "schema": "a" * 64, "tables": {t: [] for t in backup.TABLES}}
     value["sha256"] = backup.digest(value)
     return value
+
+
+def validate_recovery_services(source, target):
+    # Check both the configured host and the actual address used by libpq.
+    for info, port in ((source, 55431), (target, 55432)):
+        if (info.host != "127.0.0.1" or info.hostaddr != "127.0.0.1"
+                or info.dbname != "quizforge" or info.port != port
+                or info.server_version // 10000 != 17):
+            raise ValueError("Recovery tests require exact disposable local PostgreSQL 17 services")
+
+
+class RecoveryServiceBoundaryTests(unittest.TestCase):
+    def test_only_the_ordered_local_source_and_target_are_allowed(self):
+        def service(port, **overrides):
+            values = dict(host="127.0.0.1", hostaddr="127.0.0.1", dbname="quizforge",
+                          port=port, server_version=170011)
+            return SimpleNamespace(**(values | overrides))
+
+        source, target = service(55431), service(55432)
+        validate_recovery_services(source, target)
+        for pair in ((source, source), (target, target), (target, source),
+                     (source, service(5432)), (service(55431, dbname="other"), target),
+                     (source, service(55432, host="other")),
+                     (source, service(55432, hostaddr="192.0.2.1")),
+                     (source, service(55432, server_version=160000))):
+            with self.subTest(pair=pair), self.assertRaises(ValueError):
+                validate_recovery_services(*pair)
 
 
 class PrivateFileBoundaryTests(unittest.TestCase):
@@ -143,11 +171,11 @@ class PostgreSQLRecovery(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = psycopg.connect(os.environ["LIGHTSAIL_BACKUP_TEST_SOURCE"], autocommit=True)
+        cls.addClassCleanup(cls.source.close)
         cls.target = psycopg.connect(os.environ["LIGHTSAIL_BACKUP_TEST_TARGET"], autocommit=True)
+        cls.addClassCleanup(cls.target.close)
+        validate_recovery_services(cls.source.info, cls.target.info)
         for conn in (cls.source, cls.target):
-            if (conn.info.host != "127.0.0.1" or conn.info.dbname != "quizforge"
-                    or conn.info.port not in (55431, 55432) or conn.info.server_version // 10000 != 17):
-                raise ValueError("Recovery tests require exact disposable local PostgreSQL 17 services")
             for name in ("schema.sql", "generation_budget.sql"):
                 conn.execute(Path(__file__).with_name(name).read_text())
         cls.source.execute("""INSERT INTO app.users VALUES
@@ -229,15 +257,13 @@ class PostgreSQLRecovery(unittest.TestCase):
             INSERT INTO billing.generation_reservations VALUES
                 ('20000000-0000-0000-0000-000000000001',current_date,date_trunc('month',current_date)::date,10000000,NULL)""")
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.source.close()
-        cls.target.close()
-
     def setUp(self):
+        self.reset_target()
+        self.snapshot = backup.export_snapshot(self.source)
+
+    def reset_target(self):
         self.target.execute("TRUNCATE app.study_notification_deliveries,app.study_push_subscriptions,app.study_notification_preferences,app.card_review_logs,app.cards,app.decks,app.identity_challenges,app.quiz_history,app.user_identities,app.users,billing.generation_usage,billing.generation_reservations")
         self.target.execute("UPDATE billing.generation_policy SET enabled=false,daily_requests=0,monthly_requests=0,monthly_nano_usd=0,pricing_key='',pricing_valid_until='1970-01-01'")
-        self.snapshot = backup.export_snapshot(self.source)
 
     def target_rows(self):
         with self.target.transaction():
@@ -326,6 +352,39 @@ class PostgreSQLRecovery(unittest.TestCase):
         print(json.dumps({"synthetic_restore_seconds": round(time.monotonic() - started, 3),
                           "users": 3, "history_rows": 2, "reconciled": True,
                           "ownership_enforced": True, "spending_disabled": True}))
+
+    def test_restoring_an_older_snapshot_can_reintroduce_an_owner_deleted_quiz(self):
+        # Keep the shared source untouched. Simulate the deletion only on its
+        # disposable copy, then inspect each restored archive read-only.
+        owner = "00000000-0000-0000-0000-000000000001"
+        other = "00000000-0000-0000-0000-000000000002"
+        quiz = "10000000-0000-0000-0000-000000000001"
+        other_quiz = "10000000-0000-0000-0000-000000000002"
+        key = secrets.token_bytes(32)
+        backup.restore_snapshot(self.target, self.snapshot, commit=True)
+        before = backup.seal(backup.export_snapshot(self.target), key)
+        with self.target.transaction():
+            self.target.execute("SET LOCAL ROLE quizforge_app")
+            self.target.execute("SELECT set_config('quizforge.user_id', %s, true)", (owner,))
+            delete = "DELETE FROM app.quiz_history WHERE id = %s"
+            self.assertEqual(self.target.execute(delete, (other_quiz,)).rowcount, 0)
+            self.assertEqual(self.target.execute(delete, (quiz,)).rowcount, 1)
+        after = backup.seal(backup.export_snapshot(self.target), key)
+
+        for label, archive, expected in (("before", before, [(quiz,)]), ("after", after, [])):
+            with self.subTest(snapshot=label):
+                self.reset_target()
+                report = backup.restore_snapshot(self.target, backup.unseal(archive, key), commit=True)
+                self.assertTrue(report["reconciled"])
+                self.assertFalse(report["model_spending_enabled"])
+                self.assertTrue(report["identity_challenges_invalidated"])
+                with self.target.transaction():
+                    self.target.execute("SET TRANSACTION READ ONLY")
+                    self.target.execute("SET LOCAL ROLE quizforge_app")
+                    for user, visible in ((owner, expected), (other, [(other_quiz,)])):
+                        self.target.execute("SELECT set_config('quizforge.user_id', %s, true)", (user,))
+                        self.assertEqual(self.target.execute("SELECT id::text FROM app.quiz_history").fetchall(),
+                                         visible)
 
     def test_scheduled_offserver_receipt_recovers_into_separate_database_after_state_loss(self):
         import lightsail_backup_job as job

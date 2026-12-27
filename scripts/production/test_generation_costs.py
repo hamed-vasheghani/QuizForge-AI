@@ -16,6 +16,12 @@ def response(**updates):
 
 
 class CostAccounting(unittest.TestCase):
+    def test_long_context_rates_begin_above_272000_input_tokens(self):
+        for tokens, expected in ((272000, 68_001_200), (272001, 136_002_300)):
+            with self.subTest(input_tokens=tokens):
+                usage = {"input_tokens": tokens, "output_tokens": 1, "total_tokens": tokens + 1}
+                self.assertEqual(costs.accounted_cost(json.dumps(response(usage=usage)), 8192), expected)
+
     def test_reservation_covers_long_context_cache_writes_and_all_output(self):
         self.assertEqual(costs.maximum_cost(8192), 539745600)
         self.assertEqual(costs.accounted_cost(json.dumps(response()),8192),490000)
@@ -46,8 +52,9 @@ class CostAccounting(unittest.TestCase):
 
 class GatewayFlow(unittest.TestCase):
     def call(self, *, permitted=True, reserve_error=None, status=200, payload=None,
-             provider_error=None, settlement_error=None):
-        raw=json.dumps({"model":costs.MODEL,"input":[{"role":"user","content":"Synthetic notes"}]}).encode()
+             provider_error=None, settlement_error=None, request_fields=None):
+        body = {"model": costs.MODEL, "input": [{"role": "user", "content": "Synthetic notes"}]}
+        raw = json.dumps(body | (request_fields or {})).encode()
         handler=guard.Handler.__new__(guard.Handler)
         handler.path="/v1/responses"
         handler.headers=Message()
@@ -84,7 +91,25 @@ class GatewayFlow(unittest.TestCase):
         self.assertEqual(settle.call_args.args,(handler.server.database,reserve.call_args.args[1],490000))
         sent=json.loads(upstream.return_value.request.call_args.kwargs["body"])
         self.assertEqual(sent["service_tier"],"default")
+        self.assertNotIn("prompt_cache_options", sent)
+        self.assertNotIn("prompt_cache_retention", sent)
         self.assertEqual(sent["max_output_tokens"],8192)
+
+    def test_cache_retention_and_tier_overrides_fail_before_reservation(self):
+        breakpoint_item = {"type": "prompt_cache_breakpoint"}
+        for fields in (
+            {"prompt_cache_options": {"ttl": "12h"}},
+            {"prompt_cache_retention": "12h"},
+            {"input": [{"role": "user", "content": "Synthetic notes"}, breakpoint_item]},
+            {"input": [{"role": "user", "content": [breakpoint_item]}]},
+            {"service_tier": "priority"},
+        ):
+            with self.subTest(fields=fields):
+                handler, reserve, settle, upstream = self.call(request_fields=fields)
+                self.assertEqual(handler.reply.call_args.args[0], 400)
+                reserve.assert_not_called()
+                upstream.assert_not_called()
+                settle.assert_not_called()
 
     def test_timeout_error_malformed_or_missing_usage_retains_full_reservation(self):
         for args in ({"provider_error":TimeoutError()}, {"status":500}, {"payload":b'{}'},

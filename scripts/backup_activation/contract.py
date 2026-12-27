@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-REPOSITORY = "HamedGithubforwork/QuizForge-AI"
+REPOSITORY = "hamed-vasheghani/QuizForge-AI"
 WORKFLOW = ".github/workflows/aws-backup-activation.yml"
 CANDIDATE = "62e39f33d715cc83928390cfd5ff1728008c4053"
 MAIN_SHA256 = "c0edc4a089a6b4158f68ca1a8eef853910384d336a90fcb36ab77ccbc0140dc0"
@@ -109,31 +109,22 @@ class Settings:
 
 def trusted_invocation(env: Mapping[str, str], mode: str) -> None:
     require(mode in {"inspect", "activate", "verify"}, "MODE_INVALID")
-    event = env.get("GITHUB_EVENT_NAME")
-    push_verify = event == "push" and mode == "verify"
-    manual = event == "workflow_dispatch"
-    require((manual or push_verify)
+    require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GITHUB_REPOSITORY") == REPOSITORY
+            and env.get("GITHUB_REPOSITORY_ID") == "1307099196"
             and env.get("GITHUB_WORKFLOW_REF") == f"{REPOSITORY}/{WORKFLOW}@refs/heads/main",
             "UNTRUSTED_INVOCATION")
     sha = env.get("GITHUB_SHA", "")
     require(bool(re.fullmatch(r"[0-9a-f]{40}", sha))
             and env.get("GITHUB_WORKFLOW_SHA") == sha, "UNTRUSTED_WORKFLOW_REVISION")
     require(env.get("TF_WORKSPACE", "default") == "default", "NONDEFAULT_WORKSPACE")
-    if event == "push":
-        require(mode == "verify"
-                and not env.get("QF_REVIEWED_MANIFEST")
-                and not env.get("QF_CONFIRMATION"),
-                "PUSH_MAY_ONLY_VERIFY")
+    require(env.get("GITHUB_RUN_ATTEMPT") == "1",
+            "ACTIVATION_RERUN_REFUSED" if mode == "activate" else "RERUN_REFUSED")
     if mode == "activate":
-        require(event == "workflow_dispatch", "ACTIVATION_MUST_BE_MANUAL")
-        require(env.get("GITHUB_RUN_ATTEMPT") == "1", "ACTIVATION_RERUN_REFUSED")
         require(env.get("QF_CONFIRMATION") == CONFIRMATION, "ACTIVATION_CONFIRMATION_REQUIRED")
         require(bool(re.fullmatch(r"[0-9a-f]{64}", env.get("QF_REVIEWED_MANIFEST", ""))),
                 "REVIEWED_MANIFEST_REQUIRED")
-    if mode == "verify":
-        require(event in {"workflow_dispatch", "push"}, "VERIFY_INVOCATION_INVALID")
     require(not env.get("ACTIONS_STEP_DEBUG") and not env.get("RUNNER_DEBUG"), "DEBUG_MODE_REFUSED")
 
 

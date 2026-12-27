@@ -53,7 +53,9 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI'
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

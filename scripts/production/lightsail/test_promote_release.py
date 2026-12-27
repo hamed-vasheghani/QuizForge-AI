@@ -2,13 +2,37 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import subprocess
 import shlex
 
 from scripts.production.lightsail import promote_release
+from scripts.production.lightsail.test_manual_dispatch import TRUSTED
 
 
 class PromoteReleaseTests(unittest.TestCase):
+    def test_untrusted_promotion_rejects_before_side_effects(self):
+        with (
+            mock.patch.dict("os.environ", {**TRUSTED, "GITHUB_EVENT_NAME": "push"}, clear=True),
+            mock.patch("sys.argv", ["promote_release", "bundle", "manifest", "pins"]),
+            mock.patch("boto3.client") as client,
+            mock.patch.object(promote_release, "write_report") as report,
+        ):
+            with self.assertRaisesRegex(ValueError, "first manual dispatch"):
+                promote_release.main()
+            client.assert_not_called()
+            report.assert_not_called()
+
+    def test_missing_inspection_input_cannot_default_to_promotion(self):
+        with (
+            mock.patch.dict("os.environ", TRUSTED, clear=True),
+            mock.patch("sys.argv", ["promote_release", "bundle", "manifest", "pins"]),
+            mock.patch.object(Path, "is_file") as bundle_check,
+            mock.patch.object(promote_release, "write_report"),
+        ):
+            self.assertEqual(promote_release.main(), 1)
+            bundle_check.assert_not_called()
+
     def test_inspection_runs_real_read_only_gates_without_rollout_commands(self):
         # Only the read-only host commands below are permitted by this fixture.
         # In particular, an image pull, backup, or service restart fails it.

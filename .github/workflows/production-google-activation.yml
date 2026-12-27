@@ -3,6 +3,8 @@ name: Production Google sign-in guarded activation
   pull_request:
     paths:
     - .github/workflows/production-google-activation.yml
+    - scripts/production/lightsail/auth-release-selection.json
+    - scripts/production/lightsail/release-lock.json
     - scripts/production/lightsail/google_activation.py
     - scripts/production/lightsail/test_google_activation.py
   workflow_dispatch:
@@ -28,10 +30,18 @@ jobs:
     - name: Test fail-closed Google-only plan
       run: |-
         python -m unittest scripts.production.lightsail.test_google_plan_guard scripts.production.lightsail.test_package_recovery scripts.production.lightsail.test_google_activation -v
+    - name: Require the reviewed Google-disabled backend before requesting production access
+      if: github.event_name == 'workflow_dispatch'
+      run: python -m scripts.production.lightsail.google_activation eligibility
   activate:
     name: Activate reviewed production Google provider after backend verification
     needs: validate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'HamedGithubforwork/QuizForge-AI' && github.run_attempt == 1
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment:
@@ -74,7 +84,7 @@ jobs:
         from pathlib import Path
         run=os.environ["PREFLIGHT_RUN_ID"]
         assert re.fullmatch(r"[0-9]{1,20}",run)
-        request=urllib.request.Request("https://api.github.com/repos/HamedGithubforwork/QuizForge-AI/actions/runs/"+run,
+        request=urllib.request.Request("https://api.github.com/repos/hamed-vasheghani/QuizForge-AI/actions/runs/"+run,
          headers={"Authorization":"Bearer "+os.environ["GITHUB_TOKEN"],"Accept":"application/vnd.github+json"})
         with urllib.request.urlopen(request,timeout=30) as response:
          data=json.loads(response.read(262144))

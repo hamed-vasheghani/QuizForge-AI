@@ -35,6 +35,11 @@ on:
       - "scripts/production/build.py"
       - "frontend/**"
   workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type publish-release-candidate to confirm this production operation"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -144,9 +149,12 @@ jobs:
   build-release:
     needs: validate
     if: >-
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI'
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1 &&
+      inputs.confirmation == 'publish-release-candidate'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

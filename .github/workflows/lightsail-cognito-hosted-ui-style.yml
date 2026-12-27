@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/lightsail-cognito-hosted-ui-style.yml"
+      - "scripts/production/lightsail/manual_dispatch.py"
+      - "scripts/production/lightsail/test_manual_dispatch.py"
       - "scripts/production/lightsail/cognito-hosted-ui.css"
       - "scripts/production/lightsail/style_cognito_hosted_ui.py"
       - "scripts/production/lightsail/test_style_cognito_hosted_ui.py"
@@ -11,9 +13,17 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/lightsail-cognito-hosted-ui-style.yml"
+      - "scripts/production/lightsail/manual_dispatch.py"
+      - "scripts/production/lightsail/test_manual_dispatch.py"
       - "scripts/production/lightsail/cognito-hosted-ui.css"
       - "scripts/production/lightsail/style_cognito_hosted_ui.py"
       - "scripts/production/lightsail/test_style_cognito_hosted_ui.py"
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type apply-cognito-style to confirm this production operation"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -39,10 +49,12 @@ jobs:
   apply:
     needs: validate
     if: >-
-      github.event_name == 'push' &&
+      github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI' &&
-      github.run_attempt == 1
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1 &&
+      inputs.confirmation == 'apply-cognito-style'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -78,6 +90,8 @@ jobs:
               "Resource":"*"
             }]}
       - name: Apply reviewed QuizForge styling to production Cognito
+        env:
+          STYLE_CONFIRMATION: ${{ inputs.confirmation }}
         run: python -m scripts.production.lightsail.style_cognito_hosted_ui
       - name: Publish only sanitized style result
         if: always()

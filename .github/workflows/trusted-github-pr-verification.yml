@@ -1,4 +1,4 @@
-name: Trusted GitHub PR verification
+name: PR review report (advisory only)
 
 on:
   workflow_run:
@@ -12,7 +12,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
+  review-report:
+    name: Report verification and outstanding manual checks (no merge authority)
     if: >-
       github.event.workflow_run.workflow_id == 330113334 &&
       github.event.workflow_run.path == '.github/workflows/ci.yml' &&
@@ -41,7 +42,7 @@ jobs:
         with:
           client-id: ${{ vars.QUIZFORGE_VERIFIER_APP_CLIENT_ID }}
           private-key: ${{ secrets.QUIZFORGE_VERIFIER_APP_PRIVATE_KEY }}
-          owner: HamedGithubforwork
+          owner: hamed-vasheghani
           repositories: QuizForge-AI
           skip-token-revoke: false
           permission-actions: read
@@ -50,8 +51,8 @@ jobs:
           permission-contents: read
           permission-pull-requests: read
 
-      - name: Verify workflow_run context and perform read-only live inspection
+      - name: Check trusted evidence and list outstanding human reviews
         shell: bash
         env:
           QUIZFORGE_GITHUB_READ_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: node scripts/autonomy/run-trusted-github-verifier.cjs
+        run: node scripts/autonomy/run-trusted-github-verifier.cjs --report

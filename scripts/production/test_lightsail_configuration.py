@@ -112,8 +112,11 @@ class Configuration(unittest.TestCase):
             render(config, destination)
             self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
             for path in destination.iterdir(): self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertIn("enabled=false", (destination / "reviewed-ai-policy.sql").read_text())
-            self.assertIn("monthly_nano_usd=5000000000", (destination / "reviewed-ai-policy.sql").read_text())
+            policy = (destination / "reviewed-ai-policy.sql").read_text()
+            self.assertIn("enabled=false", policy)
+            self.assertIn("monthly_nano_usd=5000000000", policy)
+            self.assertIn("pricing_key='gpt-5.6-luna-standard-2026-12-18'", policy)
+            self.assertIn("pricing_valid_until='2027-01-17'", policy)
             self.assertNotIn("__AUTH_ORIGIN__", (destination / "Caddyfile").read_text())
             with self.assertRaises(FileExistsError): render(config, destination)
 

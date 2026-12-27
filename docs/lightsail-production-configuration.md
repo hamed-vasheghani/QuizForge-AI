@@ -63,9 +63,11 @@ unused money once; missing usage or an uncertain failure retains the maximum.
 Disabled, missing, unavailable or expired-price budget state blocks model calls.
 The prepared monthly allowance is USD5 for this gateway's model calls. It does
 not cover taxes, AWS or calls made through other keys/services. Request ceilings
-remain additional controls and are still unselected. Review current provider
-pricing before enabling AI; the prepared rate card expires October 21, 2026.
-See [AI cost controls](ai-cost-controls.md) for conservative bounds and tests.
+remain additional controls and are still unselected. The [AI cost controls
+guide](ai-cost-controls.md) lists the rate card and expiry in source. Updating
+the source leaves the deployed policy unchanged. Before enabling AI, review
+current provider prices, verify the deployed gateway and database policy use
+the same reviewed pricing key, and confirm the policy has not expired.
 
 ## Resource and storage limits
 

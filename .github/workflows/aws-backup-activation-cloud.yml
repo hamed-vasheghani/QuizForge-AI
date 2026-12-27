@@ -30,7 +30,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI'
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1 &&
+      github.workflow_ref == 'hamed-vasheghani/QuizForge-AI/.github/workflows/aws-backup-activation.yml@refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

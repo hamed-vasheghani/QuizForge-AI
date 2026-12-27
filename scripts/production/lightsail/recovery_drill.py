@@ -35,6 +35,7 @@ from scripts.production import lightsail_backup as backup  # noqa: E402
 from scripts.production import lightsail_backup_job as backup_job  # noqa: E402
 
 from scripts.production.lightsail import recovery_capacity as capacity  # noqa: E402
+from scripts.production.lightsail.manual_dispatch import require_manual_dispatch  # noqa: E402
 
 REGION = "ca-central-1"
 KEY_PARAM = "/quizforge/production/backup-key-v1"
@@ -500,13 +501,7 @@ def write_report(report: Mapping[str, Any], forbidden: list[str]) -> None:
 
 
 def run() -> int:
-    if (
-        os.environ.get("GITHUB_EVENT_NAME") != "push"
-        or os.environ.get("GITHUB_REF") != "refs/heads/main"
-        or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"
-        or os.environ.get("GITHUB_REPOSITORY") != "HamedGithubforwork/QuizForge-AI"
-    ):
-        raise ValueError("Live recovery drill requires the first trusted main-branch push")
+    require_manual_dispatch()
 
     report: dict[str, Any] = {
         "schema": 1,
@@ -671,6 +666,7 @@ def run() -> int:
 
 
 def emit_policy() -> int:
+    require_manual_dispatch()
     account = os.environ["RECOVERY_ACCOUNT_ID"]
     ident = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
     value = json.dumps(recovery_session_policy(account, ident), separators=(",", ":"))

@@ -1,5 +1,6 @@
 """Backend-first Google rollout evidence and rollback boundaries. No AWS mutations."""
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,22 +13,59 @@ from scripts.production.lightsail.google_plan_guard import (
 
 APPLICATION = "77a060cce504008a4479deacdc31279633d0fe4f"
 WORKFLOW = ".github/workflows/lightsail-release-promote.yml"
+# Only the initial backend-first build at 9c465b6d was reviewed for activation.
+# Hash the whole sorted JSON lock, including all image digests and the frontend.
+BACKEND_LOCK_SHA256 = "d4e1cd6d3250cfbde70dac8aa96864c76c09cf5590c00479b049e76e52284b40"
 
 
-def verify_preflight(metadata, report, lock, now=None):
+class ActivationIneligible(ValueError):
+    """The selected release is past the one-time provider activation stage."""
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate release evidence field")
+    return result
+
+
+def read_evidence(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
+def verify_eligibility(selection, lock):
+    if not isinstance(selection, dict) or not isinstance(lock, dict):
+        raise ValueError("Missing release selection or lock")
+    if selection.get("rollout_stage") == "google-enabled-release":
+        raise ActivationIneligible("Google-enabled release selected. For inspection use the separately "
+                                   "authorized read-only production-google-oauth-readiness.yml workflow.")
+    expected_selection = {
+        "schema": 1, "reviewed_pr": 579, "rollout_stage": "build-only-google-disabled",
+        "application_candidate_sha": APPLICATION,
+        "reviewed_source_tree_sha": "8016b2fce8056bd642bd615eef71eab106ae3800",
+    }
+    if (selection != expected_selection
+            or type(selection["schema"]) is not int or type(selection["reviewed_pr"]) is not int
+            or lock.get("application_candidate_sha") != APPLICATION
+            or lock.get("release_sha") != "27b4d377b30873330ca4ff521ffde517f03569ca"
+            or lock.get("ai_enabled") is not False
+            or hashlib.sha256(json.dumps(lock, sort_keys=True).encode()).hexdigest() != BACKEND_LOCK_SHA256):
+        raise ValueError("Unexpected reviewed backend release")
+
+
+def verify_preflight(metadata, report, lock, selection, now=None):
+    verify_eligibility(selection, lock)
     now = now or datetime.now(timezone.utc)
     updated = datetime.fromisoformat(metadata["updated_at"].replace("Z", "+00:00"))
     age = (now - updated).total_seconds()
     if (metadata.get("event") != "workflow_dispatch"
             or metadata.get("path") != WORKFLOW or metadata.get("head_branch") != "main"
             or metadata.get("status") != "completed" or metadata.get("conclusion") != "success"
-            or metadata.get("repository", {}).get("full_name") != "HamedGithubforwork/QuizForge-AI"
+            or metadata.get("repository", {}).get("full_name") != "hamed-vasheghani/QuizForge-AI"
+            or metadata.get("repository", {}).get("id") != 1307099196
+            or metadata.get("run_attempt") != 1
             or not -120 <= age <= 900):
         raise ValueError("Untrusted or stale backend inspection")
-    if (lock.get("application_candidate_sha") != APPLICATION
-            or not re.fullmatch(r"[0-9a-f]{40}", lock.get("release_sha", ""))
-            or lock.get("ai_enabled") is not False):
-        raise ValueError("Unexpected reviewed backend release")
     expected = {
         "inspection_only": True, "preflight_verified": True,
         "observed_current_release_sha": lock["release_sha"], "release_sha": lock["release_sha"],
@@ -75,9 +113,15 @@ def authorize_rollback(document, expected_pool):
 
 def main():
     try:
-        if sys.argv[1] == "preflight":
-            metadata, report, lock = [json.loads(Path(p).read_text()) for p in sys.argv[2:5]]
-            result = verify_preflight(metadata, report, lock)
+        if sys.argv[1] in {"eligibility", "preflight"}:
+            selection = read_evidence(Path(__file__).with_name("auth-release-selection.json"))
+            if sys.argv[1] == "eligibility":
+                lock = read_evidence(Path(__file__).with_name("release-lock.json"))
+                verify_eligibility(selection, lock)
+                result = {"backend_stage_eligible": True}
+            else:
+                metadata, report, lock = [read_evidence(p) for p in sys.argv[2:5]]
+                result = verify_preflight(metadata, report, lock, selection)
         elif sys.argv[1] == "scope":
             import boto3
             from scripts.production.lightsail.google_provider_readiness import exact_one, POOL_NAME
@@ -96,6 +140,8 @@ def main():
                                         os.environ["PRODUCTION_POOL_ID"])
         else:
             raise ValueError("Unsupported operation")
+    except ActivationIneligible as exc:
+        raise SystemExit(f"FAIL: {exc}") from None
     except Exception:
         raise SystemExit("FAIL: protected Google rollout prerequisite or rollback scope not verified") from None
     print(json.dumps(result, sort_keys=True))

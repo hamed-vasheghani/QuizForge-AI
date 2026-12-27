@@ -44,7 +44,7 @@ The activation controller then:
 
 ## Refresh the website feature flag
 
-After the activation workflow succeeds, manually run **Permanent Lightsail Cognito frontend correction**.
+After activation succeeds, verify that the application pin in `lightsail-frontend-hotfix.yml` still matches the approved production frontend. If a newer frontend is live, use its release process to avoid reverting it. The repository owner can run that workflow on `main` using the confirmation shown in its dispatch form. This briefly restarts the web server.
 
 That workflow rebuilds the existing pinned frontend candidate from the live Cognito configuration. Its public build flag will then expose Text-message 2FA because `GetUserPoolMfaConfig` reports SMS MFA as configured.
 

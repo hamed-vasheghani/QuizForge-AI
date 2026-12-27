@@ -4,6 +4,7 @@ import unittest
 from unittest import mock
 
 from scripts.production.lightsail import style_cognito_hosted_ui as style
+from scripts.production.lightsail.test_manual_dispatch import TRUSTED
 
 
 class _Cognito:
@@ -15,6 +16,24 @@ class _Cognito:
 
 
 class HostedUiStyleTests(unittest.TestCase):
+    @mock.patch.object(style, "write_report")
+    @mock.patch.object(style.boto3, "client")
+    def test_only_confirmed_manual_dispatch_reaches_cognito(self, client, write_report):
+        env = {**TRUSTED, "STYLE_CONFIRMATION": "apply-cognito-style"}
+        for override in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_RUN_ATTEMPT": "2"},
+                         {"GITHUB_REPOSITORY_ID": ""}, {"STYLE_CONFIRMATION": ""}):
+            with self.subTest(override=override), mock.patch.dict("os.environ", {**env, **override}, clear=True):
+                self.assertEqual(style.main(), 1)
+                client.assert_not_called()
+        client.return_value.list_user_pools.return_value = _Cognito().list_user_pools()
+        client.return_value.list_user_pool_clients.return_value = _Cognito().list_user_pool_clients()
+        client.return_value.get_ui_customization.return_value = {
+            "UICustomization": {"CSS": style.validate_css(style.CSS_PATH.read_text(encoding="utf-8"))}
+        }
+        with mock.patch.dict("os.environ", env, clear=True):
+            self.assertEqual(style.main(), 0)
+        client.return_value.set_ui_customization.assert_not_called()
+
     def test_reviewed_css_is_small_and_matches_quizforge_brand(self):
         css = style.validate_css(style.CSS_PATH.read_text(encoding="utf-8"))
         self.assertLessEqual(len(css.encode("utf-8")), 3072)

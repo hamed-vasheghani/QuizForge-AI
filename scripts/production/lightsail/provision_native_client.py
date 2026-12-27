@@ -10,9 +10,23 @@ import boto3
 from botocore.config import Config
 
 from scripts.production.lightsail import native_auth_readiness as readiness
+from scripts.production.lightsail.manual_dispatch import require_manual_dispatch
 
 RESULT = Path('native-client-registration-results/summary.json')
 CONFIRMATION = 'register-reviewed-desktop-client'
+
+
+def require_registration_context() -> str:
+    """Check before assuming either AWS role and again before registration."""
+    require_manual_dispatch()
+    if os.environ.get('REGISTRATION_CONFIRMATION') != CONFIRMATION:
+        raise ValueError('Explicit desktop client registration confirmation required')
+    commit = readiness.source_commit()
+    actual = subprocess.run(['git', '-C', str(readiness.CHECKOUT), 'rev-parse', 'HEAD'],
+                            capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+    if actual != commit:
+        raise ValueError('Wrong policy checkout')
+    return commit
 
 
 def register(sts, cognito, report, *, policy=readiness.expected_policy, verify=readiness.verify_policy):
@@ -57,17 +71,7 @@ def main():
               'create_attempted': False, 'changes_performed': False, 'configuration_verified': False,
               'existing_clients_modified': False, 'application_deployed': False, 'login_acceptance_performed': False}
     try:
-        if (os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
-                or os.environ.get('GITHUB_REF') != 'refs/heads/main'
-                or os.environ.get('GITHUB_REPOSITORY') != 'HamedGithubforwork/QuizForge-AI'
-                or os.environ.get('GITHUB_RUN_ATTEMPT') != '1'
-                or os.environ.get('REGISTRATION_CONFIRMATION') != CONFIRMATION):
-            raise ValueError('Explicit first-attempt main dispatch required')
-        commit = readiness.source_commit()
-        actual = subprocess.run(['git', '-C', str(readiness.CHECKOUT), 'rev-parse', 'HEAD'],
-                                capture_output=True, text=True, timeout=10, check=True).stdout.strip()
-        if actual != commit:
-            raise ValueError('Wrong policy checkout')
+        commit = require_registration_context()
         # CreateUserPoolClient has no idempotency token; never auto-retry an uncertain write.
         config = Config(retries={'total_max_attempts': 1}, connect_timeout=10, read_timeout=30)
         register(boto3.client('sts', region_name=readiness.REGION, config=config),

@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from scripts.production.lightsail import recovery_drill as drill
+from scripts.production.lightsail.test_manual_dispatch import TRUSTED
 
 
 class _Paginator:
@@ -29,6 +30,18 @@ class _S3:
 
 
 class RecoveryDrillTests(unittest.TestCase):
+    def test_push_cannot_emit_policy_or_start_recovery(self):
+        with (
+            mock.patch.dict("os.environ", {**TRUSTED, "GITHUB_EVENT_NAME": "push"}, clear=True),
+            mock.patch("boto3.client") as client,
+            mock.patch.object(drill, "write_report") as report,
+        ):
+            for operation in (drill.emit_policy, drill.run):
+                with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "first manual dispatch"):
+                    operation()
+            client.assert_not_called()
+            report.assert_not_called()
+
     def test_latest_receipt_uses_newest_current_valid_version(self):
         old = datetime(2026, 9, 24, 1, tzinfo=timezone.utc)
         new = datetime(2026, 9, 25, 1, tzinfo=timezone.utc)

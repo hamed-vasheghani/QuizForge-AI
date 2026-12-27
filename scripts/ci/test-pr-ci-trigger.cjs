@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict')
-const { spawnSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const http = require('node:http')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -16,12 +16,237 @@ const repositoryRoot = path.resolve(__dirname, '../..')
 const workflowPath = path.join(repositoryRoot, '.github/workflows/ci.yml')
 const classifierPath = path.join(repositoryRoot, 'scripts/ci/classify-changed-files.sh')
 const mergeGroupValidatorPath = path.join(repositoryRoot, 'scripts/ci/validate-merge-group-commits.sh')
+const requiredGateName = 'Required PR gate'
+const periodFixCandidate = 'cd1407b3809bcd2062194853e6b96f04a2525105'
+
+test('every tracked workflow matches the independently reviewed inventory', () => {
+  const { TRUSTED_WORKFLOW_BLOBS } = require('../autonomy/github-pr-risk-review.cjs')
+  // Compare committed blobs directly so checkout line endings cannot change the hashes.
+  const tree = execFileSync('git', ['ls-tree','-r','-z','HEAD','--','.github/workflows'], {
+    cwd: repositoryRoot, encoding: 'utf8',
+  })
+  const tracked = {}
+  for (const entry of tree.split('\0').filter(Boolean)) {
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(\.github\/workflows\/[^/]+)$/.exec(entry)
+    assert.ok(match, 'The workflow inventory must contain only regular top-level files')
+    tracked[match[2]] = match[1]
+  }
+  assert.deepEqual(tracked, TRUSTED_WORKFLOW_BLOBS,
+    'Review workflow additions, removals and edits before updating the trusted inventory')
+})
+
+// The CI policy job runs on every PR, including edits to a single cloud workflow.
+for (const [workflow, job, confirmation] of [
+  ['production-google-incident', 'production-readonly'],
+  ['production-google-oauth-readiness', 'production-readonly'],
+  ['aws-backup-activation', 'backup'],
+  ['aws-backup-activation-cloud', 'backup'],
+  ['cognito-sms-activation', 'operate'],
+  ['desktop-native-client-registration', 'register', 'register-reviewed-desktop-client'],
+  ['lightsail-app-stage', 'stage'],
+  ['lightsail-backup-timer-activation', 'activate'],
+  ['lightsail-database-migrations', 'migrate'],
+  ['lightsail-frontend-hotfix', 'deploy', 'deploy-period-grading'],
+  ['lightsail-manual-control', 'control'],
+  ['lightsail-mixed-quiz', 'operate'],
+  ['lightsail-openai-key-rotation', 'rotate', 'rotate-production-openai-key'],
+  ['lightsail-production-quiz-e2e', 'production-e2e'],
+  ['lightsail-ssh-host-trust-probe', 'probe'],
+  ['lightsail-study-notifier-activation', 'activate'],
+  ['production-google-activation', 'activate'],
+  ['lightsail-cognito-hosted-ui-style', 'apply', 'apply-cognito-style'],
+  ['lightsail-release-candidate-build', 'build-release', 'publish-release-candidate'],
+  ['production-google-terraform-plan', 'protected-plan', 'plan-google-terraform'],
+]) {
+  test(`trusted cloud dispatch before credentials in ${workflow}`, () => {
+    const source = fs.readFileSync(path.join(path.dirname(workflowPath), workflow + '.yml'), 'utf8')
+      .replace(/\r\n/g, '\n')
+    const sections = source.split(`\n  ${job}:\n`)
+    assert.equal(sections.length, 2, 'expected a single privileged job')
+    const [header, section] = sections
+    assert.doesNotMatch(header, /id-token:\s*write/)
+    assert.match(section, /^      id-token: write$/m)
+    assert.doesNotMatch(section, /^  \S/m, 'review any additional jobs after the privileged job')
+
+    const expected = [
+      "github.event_name == 'workflow_dispatch'",
+      "github.ref == 'refs/heads/main'",
+      "github.repository == 'hamed-vasheghani/QuizForge-AI'",
+      "github.repository_id == '1307099196'",
+      'github.run_attempt == 1',
+    ]
+    if (workflow === 'aws-backup-activation-cloud') {
+      assert.match(header, /^  workflow_call:$/m)
+      expected.push("github.workflow_ref == 'hamed-vasheghani/QuizForge-AI/.github/workflows/aws-backup-activation.yml@refs/heads/main'")
+    } else {
+      assert.match(header, /^  workflow_dispatch:$/m)
+      assert.match(section, /^    needs: validate\n    if: >-$/m)
+    }
+    if (workflow === 'lightsail-manual-control') {
+      assert.match(header, /^        default: select-operation$/m)
+      expected.push("(inputs.operation == 'stop' || inputs.operation == 'start')")
+    }
+    if (workflow === 'lightsail-mixed-quiz') {
+      expected.push("github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'")
+      assert.doesNotMatch(header, /^  push:$/m)
+      assert.match(header, /^        default: inspect$/m)
+      assert.match(header, /^      confirmation:\n        description: .+\n        required: true\n        type: string\n\npermissions:/m)
+      assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
+      const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
+      assert.ok(beforeAws.length < section.length)
+      assert.deepEqual(beforeAws.match(/^          ref: .+$/gm), ['          ref: ' + periodFixCandidate])
+      assert.ok(beforeAws.includes('test "$(git -C reviewed-app rev-parse HEAD)" = "' + periodFixCandidate + '"'))
+      assert.match(beforeAws, /from scripts\.production\.lightsail\.mixed_quiz import reviewed_request; reviewed_request\(\)/)
+      const modes = ['inspect', 'apply', 'rollback'].map(mode =>
+        `(inputs.mode == '${mode}' && inputs.confirmation == '${mode}-concept-periods')`)
+      expected.push('(' + modes.join(' || ') + ')')
+    }
+    if (confirmation) {
+      if (workflow === 'desktop-native-client-registration') {
+        assert.doesNotMatch(header, /^  push:$/m)
+        assert.match(header, /^      - scripts\/production\/lightsail\/manual_dispatch\.py$/m)
+        const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
+        assert.ok(beforeAws.length < section.length, 'expected the registration AWS sessions')
+        assert.match(beforeAws, /^          require_registration_context\(\)$/m)
+        assert.equal((section.match(/^          REGISTRATION_CONFIRMATION: \$\{\{ inputs\.confirmation \}\}$/gm) || []).length, 2)
+      } else if (workflow === 'lightsail-frontend-hotfix') {
+        expected.push("github.actor == 'hamed-vasheghani'", "github.triggering_actor == 'hamed-vasheghani'")
+        assert.doesNotMatch(header, /^  push:$|secrets\./m)
+        const probe = fs.readFileSync(path.join(path.dirname(workflowPath), 'lightsail-ssh-host-trust-probe.yml'), 'utf8')
+        assert.match(probe, /^      group: quizforge-lightsail-ssh-host-trust-probe$/m)
+        assert.ok(header.includes("&& 'quizforge-lightsail-ssh-host-trust-probe' || format('frontend-check-{0}', github.run_id)"))
+        assert.match(section, /^      group: quizforge-permanent-existing-release-promotion$/m)
+        assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
+        const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
+        assert.ok(beforeAws.length < section.length)
+        const candidate = periodFixCandidate
+        for (const jobSource of [header, beforeAws]) {
+          assert.deepEqual(jobSource.match(/^          ref: .+$/gm), ['          ref: ' + candidate])
+          assert.match(jobSource, /^          sparse-checkout: frontend\n          path: application-candidate\n          persist-credentials: false$/m)
+        }
+        assert.ok(beforeAws.includes('test "$(git -C application-candidate rev-parse HEAD)" = "' + candidate + '"'))
+        assert.match(beforeAws, /import require_frontend_dispatch; require_frontend_dispatch\(\)/)
+        assert.match(beforeAws, /^      FRONTEND_GRADING_CONFIRMATION: \$\{\{ inputs\.confirmation \}\}$/m)
+      } else if (workflow === 'lightsail-openai-key-rotation') {
+        assert.doesNotMatch(header, /^  push:$/m)
+        assert.match(header, /^      - "scripts\/production\/lightsail\/manual_dispatch\.py"$/m)
+        const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
+        assert.match(beforeAws, /^          require_manual_dispatch\(\)$/m)
+        const secretSteps = source.split(/^      - /m).filter(step => step.includes('secrets.PRODUCTION_OPENAI_API_KEY'))
+        assert.equal(secretSteps.length, 1)
+        assert.match(secretSteps[0], /^name: Rotate only the production guard credential/m)
+        assert.match(secretSteps[0], /python -m scripts\.production\.lightsail\.rotate_openai_key/)
+        assert.doesNotMatch(header, /PRODUCTION_OPENAI_API_KEY/)
+      } else {
+        assert.match(header, /^  push:$/m)
+      }
+      const inputs = header.split('  workflow_dispatch:\n')[1].split('\npermissions:')[0]
+      assert.match(inputs, /^    inputs:\n      confirmation:$/m)
+      assert.match(inputs, /^        required: true$/m)
+      assert.match(inputs, /^        type: string$/m)
+      assert.doesNotMatch(inputs, /default:/)
+      expected.push(`inputs.confirmation == '${confirmation}'`)
+    }
+    const gates = [...section.matchAll(/^    if: >-\n((?:      .+\n)+)/gm)]
+    assert.deepEqual(gates.map(match => match[1].trim().replace(/\s+/g, ' ')), [expected.join(' && ')])
+  })
+}
+
+test('AI canary restricts provider key access and paid calls to explicit trusted dispatch', () => {
+  const source = fs.readFileSync(path.join(path.dirname(workflowPath), 'ai-live-canary.yml'), 'utf8')
+    .replace(/\r\n/g, '\n')
+  assert.match(source, /^  push:$/m)
+  assert.match(source, /^  workflow_dispatch:\n    inputs:\n      run_live:\n        description: .+\n        type: boolean\n        required: true\n        default: false$/m)
+  assert.doesNotMatch(source, /head_commit|commits\[|github\.event\.commits|approved single AI canary/i)
+  const steps = source.split(/^      - /m)
+  const simulation = steps.filter(step => step.includes('ai_canary.py --simulate'))
+  assert.equal(simulation.length, 1)
+  assert.doesNotMatch(simulation[0], /OPENAI_API_KEY|^        if:/m)
+  const privileged = steps.filter(step => /\bsecrets\b/i.test(step))
+  assert.equal(privileged.length, 2)
+  assert.equal((source.match(/\bsecrets\b/gi) || []).length, 2)
+  assert.match(privileged[0], /if \[ -z "\$OPENAI_API_KEY" \]/)
+  assert.match(privileged[1], /ai_canary\.py --application .*\/live\.json"/)
+  const expected = [
+    "github.event_name == 'workflow_dispatch'",
+    "github.ref == 'refs/heads/main'",
+    "github.repository == 'hamed-vasheghani/QuizForge-AI'",
+    "github.repository_id == '1307099196'",
+    'github.run_attempt == 1',
+    'inputs.run_live == true',
+  ]
+  for (const step of privileged) {
+    const gate = step.match(/^name: .+\n        if: >-\n((?:          .+\n)+)        env:\n          OPENAI_API_KEY: \$\{\{ secrets\.OPENAI_API_KEY \}\}\n        run:/)
+    assert.ok(gate, 'the key must be step-scoped behind an explicit condition')
+    assert.equal(gate[1].trim().replace(/\s+/g, ' '), expected.join(' && '))
+  }
+})
 
 function bashExecutable() {
   return process.platform === 'win32' && fs.existsSync('C:/Program Files/Git/bin/bash.exe')
     ? 'C:/Program Files/Git/bin/bash.exe'
     : 'bash'
 }
+
+test('bridge checks the live PR and attempt before retry or escalation, without replaying uncertain writes', t => {
+  const source = fs.readFileSync(path.join(repositoryRoot, '.github/workflows/quizforge-autonomy-bridge.yml'), 'utf8')
+    .replace(/\r\n/g, '\n')
+  const retry = source.split('  retry-once:\n')[1].split('  queue-merged-pr:\n')[0]
+  const queue = source.split('  queue-repeat-failure:\n')[1]
+  for (const job of [retry, queue]) {
+    assert.match(job, /github\.run_attempt == 1 &&/)
+    assert.match(job, /if: steps\.scope\.outputs\.current == 'true'/)
+    assert.doesNotMatch(job, /checkout@|gh run rerun/)
+  }
+  assert.match(retry, /github\.event\.workflow_run\.run_attempt == 1 &&/)
+  assert.match(retry, /- &check-current-failure/)
+  assert.match(queue, /- \*check-current-failure/)
+  const [scope, submit] = [...retry.matchAll(/^        run: \|\n((?:(?:          .*|)\n)+)/gm)]
+    .map(match => match[1].replace(/^          /gm, ''))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const pr = { number: 17, state: 'open', head: { sha: 'a'.repeat(40), repo: { id: 9 } },
+    base: { ref: 'main', sha: 'b'.repeat(40), repo: { id: 9 } } }
+  const run = { id: 42, event: 'pull_request', head_sha: pr.head.sha, status: 'completed',
+    conclusion: 'failure', run_attempt: 1, pull_requests: [pr] }
+  fs.writeFileSync(path.join(dir, 'event'), JSON.stringify({ repository: { id: 9 }, workflow_run: run }))
+  function execute(script, livePr = pr, liveRun = run, post = 0) {
+    const mock = `
+      gh() {
+        echo "$1 $2 $3 $4" >> calls
+        case "$1 $2" in
+          'api repos/org/app/pulls/17') jq "$4" <<< "$PR" ;;
+          'api repos/org/app/actions/runs/42') jq "$4" <<< "$RUN" ;;
+          'api --method') return "$POST" ;;
+          'pr comment') return 0 ;;
+          *) return 2 ;;
+        esac
+      }
+    `
+    fs.writeFileSync(path.join(dir, 'calls'), '')
+    fs.writeFileSync(path.join(dir, 'outputs'), '')
+    const result = spawnSync(bashExecutable(), ['-c', mock + script], { cwd: dir, encoding: 'utf8',
+      env: { PATH: process.env.PATH, GITHUB_EVENT_PATH: 'event', GITHUB_OUTPUT: 'outputs',
+        GITHUB_REPOSITORY: 'org/app', REPOSITORY: 'org/app', PR_NUMBER: '17', RUN_ID: '42',
+        PR: JSON.stringify(livePr), RUN: JSON.stringify(liveRun), POST: String(post) } })
+    assert.equal(result.status, post, result.stderr)
+    return { calls: fs.readFileSync(path.join(dir, 'calls'), 'utf8').trim().split('\n'), output: fs.readFileSync(path.join(dir, 'outputs'), 'utf8') }
+  }
+  assert.match(execute(scope).output, /current=true/)
+  for (const patch of [{ state: 'closed' }, { head: { ...pr.head, sha: 'c'.repeat(40) } },
+    { base: { ...pr.base, sha: 'd'.repeat(40) } }, { base: { ...pr.base, ref: 'application/production' } },
+    { head: { ...pr.head, repo: { id: 10 } } }]) {
+    assert.match(execute(scope, { ...pr, ...patch }).output, /current=false/)
+  }
+  for (const patch of [{ run_attempt: 2 }, { status: 'queued' }, { conclusion: 'success' },
+    { pull_requests: [] }, { pull_requests: [pr, pr] }]) {
+    assert.match(execute(scope, pr, { ...run, ...patch }).output, /current=false/)
+  }
+  const post = 'api --method POST repos/org/app/actions/runs/42/rerun-failed-jobs'
+  assert.deepEqual(execute(submit).calls, [post, 'pr comment 17 --repo'])
+  const uncertain = execute(submit, pr, { ...run, run_attempt: 2 }, 1)
+  assert.deepEqual(uncertain.calls, [post, 'api repos/org/app/actions/runs/42 --jq {run_attempt,status,conclusion}'])
+})
 
 function runClassifier(cwd, overrides = {}, classifierContents) {
   const outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'quizforge-ci-classifier-'))
@@ -85,6 +310,23 @@ test('CI runs a PR-associated gate for stacked PR opened, synchronize, and reope
   assert.equal(allowsPullRequestActivity(workflow, 'main', 'edited'), false)
   assert.match(workflow, /name:\s*Required PR gate/)
   assert.match(workflow, /required-pr-gate:/)
+})
+
+test('design checks run unconditionally inside the required changes job', () => {
+  const workflow = fs.readFileSync(workflowPath, 'utf8')
+  const changes = workflow.split('  changes:\n')[1].split('  backend-tests:\n')[0]
+  assert.doesNotMatch(changes, /^\s+(?:if|continue-on-error):/m)
+  assert.deepEqual(changes.trimEnd().split('        run: |\n').at(-1).split('\n'), [
+    '          python3 -B scripts/ci/check_design_rules.py',
+    '          python3 -B -m unittest -v scripts.ci.test_design_rules scripts.ci.test_quiz_consistency',
+  ])
+  const gate = workflow.split('  required-pr-gate:\n')[1].split(/^  [\w-]+:$/m)[0]
+  assert.match(gate, /^      - changes$/m)
+  assert.deepEqual(gate.split('\n').filter(line => line.includes('CHANGES_RESULT:')), [
+    '          CHANGES_RESULT: ${{ needs.changes.result }}',
+  ])
+  const policy = workflow.split('  workflow-policy-tests:\n')[1].split(/^  [\w-]+:$/m)[0]
+  assert.ok(policy.split('\n').includes('        run: node --experimental-strip-types --test scripts/ci/quiz_consistency.test.mjs'))
 })
 
 test('regression model rejects the prior main-only retarget procedure', () => {
@@ -167,10 +409,19 @@ test('integration coordinator source and tests trigger autonomy verification', (
   assert.ok(pullRequestStart > pushStart, 'push filters must precede pull_request filters')
   const pushBlock = workflow.slice(pushStart, pullRequestStart)
   const coordinatorPaths = [
+    'scripts/autonomy/work-checks.cjs',
+    'scripts/autonomy/test/work-checks.test.cjs',
     'scripts/autonomy/integration-coordinator.cjs',
     'scripts/autonomy/test/integration-coordinator.test.cjs',
     'scripts/autonomy/trusted-integration-verifier.cjs',
     'scripts/autonomy/test/trusted-integration-verifier.test.cjs',
+    'scripts/autonomy/agent-runner.cjs',
+    'scripts/autonomy/agent-graph.cjs',
+    'scripts/autonomy/candidate-checks.cjs',
+    'scripts/autonomy/local-agent.cjs',
+    'scripts/autonomy/test/agent-runner.test.cjs',
+    'scripts/autonomy/test/candidate-checks.test.cjs',
+    'scripts/autonomy/test/local-agent.test.cjs',
     'scripts/autonomy/checkpoint-history-store.cjs',
     'scripts/autonomy/test/checkpoint-history.test.cjs',
     'scripts/autonomy/github-pr-risk-review.cjs',
@@ -207,8 +458,10 @@ test('integration coordinator source and tests trigger autonomy verification', (
   const autonomyJobStart = workflow.indexOf('  autonomy-tests:')
   const requiredGateStart = workflow.indexOf('  required-pr-gate:', autonomyJobStart)
   const autonomyJob = workflow.slice(autonomyJobStart, requiredGateStart)
+  assert.match(autonomyJob, /node --test .*scripts\/autonomy\/test\/work-checks\.test\.cjs/)
   assert.match(autonomyJob, /node --test scripts\/autonomy\/test\/optimization-orchestrator\.test\.cjs scripts\/autonomy\/test\/automatic-merge-policy\.test\.cjs scripts\/autonomy\/test\/integration-coordinator\.test\.cjs scripts\/autonomy\/test\/trusted-integration-verifier\.test\.cjs scripts\/autonomy\/test\/github-native-preflight\.test\.cjs scripts\/autonomy\/test\/github-pr-risk-review\.test\.cjs scripts\/autonomy\/test\/batch-task-queue\.test\.cjs scripts\/autonomy\/test\/checkpoint-history\.test\.cjs/,
     'autonomy CI must execute policy, coordinator, and verifier regression suites when classified relevant')
+  assert.ok(autonomyJob.includes('node --test scripts/autonomy/test/agent-runner.test.cjs scripts/autonomy/test/candidate-checks.test.cjs scripts/autonomy/test/local-agent.test.cjs'))
 })
 
 test('Local Qwen diagnostic dispatch requires and records exact tool and application revisions before downloads', () => {

@@ -7,6 +7,8 @@ on:
       - "scripts/production/lightsail/recovery_drill.py"
       - "scripts/production/lightsail/recovery_drill_remote.sh"
       - "scripts/production/lightsail/test_recovery_drill.py"
+      - "scripts/production/lightsail/manual_dispatch.py"
+      - "scripts/production/lightsail/test_manual_dispatch.py"
       - "scripts/production/lightsail_backup.py"
       - "scripts/production/lightsail_backup_job.py"
       - "scripts/production/schema.sql"
@@ -35,6 +37,7 @@ jobs:
         run: python -m pip install --require-hashes -r scripts/production/requirements.lock
       - name: Validate recovery drill without cloud credentials
         run: |
+          python -m unittest scripts.production.lightsail.test_manual_dispatch -v
           python -m py_compile scripts/production/lightsail/recovery_drill.py scripts/production/lightsail/recovery_capacity.py
           python -m unittest scripts.production.lightsail.test_recovery_drill -v
           bash -n scripts/production/lightsail/recovery_drill_remote.sh
@@ -45,7 +48,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI' &&
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
       github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 55

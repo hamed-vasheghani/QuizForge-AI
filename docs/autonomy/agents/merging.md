@@ -6,6 +6,7 @@
 | --- | --- |
 | Default merge mode <!--policy:mode--> | Manual |
 | Manual approval scope <!--policy:approval--> | Repository, PR number, head SHA, target branch |
+| Authorized GitHub mutations during integration <!--policy:mutations--> | Merge Manager only, fresh live PR and gate checks |
 | Every PR <!--policy:reviews--> | Independent Reviewer, independent QA, applicable specialists, final independent Merge Manager |
 | Automatic candidates <!--policy:security--> | Security/Privacy |
 | Sourcery AI <!--policy:sourcery--> | Optional |
@@ -47,7 +48,7 @@ Repository code cannot authenticate connected host-tool calls. For standing-poli
 
 ## Final checks and authority
 
-Only the Merge Manager may perform an authorized merge. The checkpoint library records evidence and results without calling GitHub. The Coordinator and Developer may neither override a rejection nor alter eligibility policy during a run.
+Only the Merge Manager may perform an authorized merge. During integration the Merge Manager alone performs any authorized GitHub mutation after independently re-fetching the live PR and all gates. The checkpoint library records evidence and results without calling GitHub. The Coordinator and Developer may neither override a rejection nor alter eligibility policy during a run.
 
 Immediately before merging, independently re-fetch the live PR, head and base refs and SHAs, required checks, reviews, unresolved findings, conflicts, protections, rulesets, and side effects. Stop and report any change, failed requirement, ambiguity, or inaccessible evidence. Reassess before proceeding.
 

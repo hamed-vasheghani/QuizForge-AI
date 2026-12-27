@@ -255,35 +255,51 @@ class PlanTests(unittest.TestCase):
 
 
 class InvocationTests(unittest.TestCase):
-    def test_manual_main_only_and_no_activation_reruns(self):
-        trusted_invocation(environment(), "inspect")
+    def test_manual_dispatch_first_attempt_only_for_every_mode(self):
+        for mode in ("inspect", "verify", "activate"):
+            env = environment(mode)
+            if mode == "activate":
+                env.update(QF_CONFIRMATION=CONFIRMATION, QF_REVIEWED_MANIFEST="b" * 64)
+            trusted_invocation(env, mode)
+            with self.subTest(mode=mode, event="push"), self.assertRaisesRegex(Refused, "UNTRUSTED_INVOCATION"):
+                trusted_invocation(dict(env, GITHUB_EVENT_NAME="push"), mode)
+            for attempt in (None, "", "0", "2", "01"):
+                invalid = env.copy()
+                if attempt is None:
+                    del invalid["GITHUB_RUN_ATTEMPT"]
+                else:
+                    invalid["GITHUB_RUN_ATTEMPT"] = attempt
+                code = "ACTIVATION_RERUN_REFUSED" if mode == "activate" else "RERUN_REFUSED"
+                with self.subTest(mode=mode, attempt=attempt), self.assertRaisesRegex(Refused, f"^{code}$"):
+                    trusted_invocation(invalid, mode)
+
+    def test_untrusted_context_and_invalid_modes(self):
         cases = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/tags/main",
-                 "GITHUB_REPOSITORY": "someone/fork", "GITHUB_WORKFLOW_REF": "other/workflow@refs/heads/main",
+                 "GITHUB_REPOSITORY": "someone/fork", "GITHUB_REPOSITORY_ID": "1307099197",
+                 "GITHUB_WORKFLOW_REF": "other/workflow@refs/heads/main",
                  "GITHUB_WORKFLOW_SHA": "b" * 40, "TF_WORKSPACE": "production", "RUNNER_DEBUG": "1"}
         for key, value in cases.items():
             env = environment()
             env[key] = value
             with self.subTest(key=key), self.assertRaises(Refused):
                 trusted_invocation(env, "inspect")
-        push = environment()
-        push["GITHUB_EVENT_NAME"] = "push"
-        trusted_invocation(push, "verify")
-        for forbidden_mode in ("activate", "inspect"):
-            with self.subTest(mode=forbidden_mode), self.assertRaises(Refused):
-                trusted_invocation(push, forbidden_mode)
-        push_with_confirmation = dict(push, QF_CONFIRMATION=CONFIRMATION)
+        missing_id = environment()
+        del missing_id["GITHUB_REPOSITORY_ID"]
+        with self.assertRaises(Refused):
+            trusted_invocation(missing_id, "inspect")
+        push_with_confirmation = dict(environment("verify"), GITHUB_EVENT_NAME="push", QF_CONFIRMATION=CONFIRMATION)
         with self.assertRaises(Refused):
             trusted_invocation(push_with_confirmation, "verify")
         for mode in ("destroy", "notify", "apply", "inspect; echo unsafe"):
             with self.assertRaises(Refused):
                 trusted_invocation(environment(), mode)
+
+    def test_activation_requires_explicit_confirmation_and_reviewed_manifest(self):
         env = environment("activate")
-        with self.assertRaises(Refused):
+        with self.assertRaisesRegex(Refused, "ACTIVATION_CONFIRMATION_REQUIRED"):
             trusted_invocation(env, "activate")
-        env.update(QF_CONFIRMATION=CONFIRMATION, QF_REVIEWED_MANIFEST="b" * 64)
-        trusted_invocation(env, "activate")
-        env["GITHUB_RUN_ATTEMPT"] = "2"
-        with self.assertRaises(Refused):
+        env["QF_CONFIRMATION"] = CONFIRMATION
+        with self.assertRaisesRegex(Refused, "REVIEWED_MANIFEST_REQUIRED"):
             trusted_invocation(env, "activate")
 
     def test_private_settings_validation(self):

@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - .github/workflows/desktop-native-client-registration.yml
+      - scripts/production/requirements.lock
+      - scripts/production/lightsail/manual_dispatch.py
+      - scripts/production/lightsail/test_manual_dispatch.py
       - scripts/production/lightsail/provision_native_client.py
       - scripts/production/lightsail/test_provision_native_client.py
       - scripts/production/lightsail/native_auth_readiness.py
@@ -57,14 +60,20 @@ jobs:
           persist-credentials: false
       - name: Test controller and exact application configuration policy without AWS
         run: |
-          python -m unittest scripts.production.lightsail.test_native_auth_readiness scripts.production.lightsail.test_provision_native_client -v
+          python -m unittest scripts.production.lightsail.test_manual_dispatch scripts.production.lightsail.test_native_auth_readiness scripts.production.lightsail.test_provision_native_client -v
           python -m py_compile scripts/production/lightsail/native_auth_readiness.py
           node --test application-configuration/desktop/test/native-client-config.test.cjs
 
   register:
     name: Register only the reviewed public desktop client
     needs: validate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirmation == 'register-reviewed-desktop-client'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1 &&
+      inputs.confirmation == 'register-reviewed-desktop-client'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -96,6 +105,14 @@ jobs:
           ref: ${{ steps.policy.outputs.commit }}
           path: application-configuration
           persist-credentials: false
+      - name: Check exact dispatch and configuration before AWS access
+        env:
+          REGISTRATION_CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          python - <<'PY'
+          from scripts.production.lightsail.provision_native_client import require_registration_context
+          require_registration_context()
+          PY
       - name: Assume read-only Cognito metadata session
         uses: aws-actions/configure-aws-credentials@v6
         with:

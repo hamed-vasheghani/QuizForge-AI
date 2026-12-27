@@ -18,6 +18,12 @@ on:
       - "scripts/production/lightsail/test_google_plan_guard.py"
       - "scripts/production/lightsail/package_recovery.py"
       - "scripts/production/lightsail/test_package_recovery.py"
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type plan-google-terraform to confirm this production operation"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -43,10 +49,12 @@ jobs:
     name: Inspect existing production state and proposed Cognito-only changes
     needs: validate
     if: >-
-      github.event_name == 'push' &&
+      github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
-      github.repository == 'HamedGithubforwork/QuizForge-AI' &&
-      github.run_attempt == 1
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.repository_id == '1307099196' &&
+      github.run_attempt == 1 &&
+      inputs.confirmation == 'plan-google-terraform'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:

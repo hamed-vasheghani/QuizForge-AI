@@ -84,7 +84,7 @@ The current production stack runs on AWS Lightsail with Cognito authentication, 
 - Email verification
 - Forgot/reset password
 - Optional TOTP MFA
-- SMS MFA activation path once AWS End User Messaging SMS prerequisites are approved
+- [SMS MFA activation](docs/cognito-sms-activation.md) is deferred until AWS approves production SMS access and an SMS-capable phone number or pool is available in `ca-central-1`.
 - Session refresh/retry behavior
 - Production Cognito hosted login with a guarded identity/recovery path
 
@@ -209,6 +209,12 @@ npm --prefix e2e test
 ```
 
 ## Local development
+
+### Platform scope
+
+The tested web development setup uses Windows 11 x64, Python 3.11.16, Node.js 22 and Chromium. The PostgreSQL restore rehearsal used Linux containers in Docker Desktop.
+
+Quiz From Notes Desktop 0.1.6 is a separate internal Windows x64 preview. These checks do not establish native Windows ARM64, macOS or Linux desktop support.
 
 ### Prerequisites
 

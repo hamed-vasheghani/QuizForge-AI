@@ -29,13 +29,15 @@ included in the report. A missing secret blocks the live test. Set it through
 the repository's Settings → Secrets and variables → Actions interface, not an
 issue, PR comment, chat message, or source file.
 
-An authorized push is restricted to the exact commit message recorded in the
-workflow. Other pushes only run the simulation. Workflow reruns cannot make a
-paid request. The owner supplied the missing key and the one-request
-authorization was consumed by successful run 35571516905. Do not use the trigger
-again without authorization for another paid attempt. The optional manual
-dispatch, where available, requires `run_live=true`. Inspect prior evidence
-first; do not repeatedly run this fixture to reset the monthly budget.
+The owner supplied the missing key, and successful run 35571516905 consumed
+the September 21 approval for one paid request. Each new paid attempt requires
+fresh, separate owner approval. Review prior evidence first. Never repeat this
+fixture to reset the monthly budget.
+
+Matching pushes run synthetic checks only, regardless of the commit message.
+Only the first attempt of a manual dispatch from `main` in
+`hamed-vasheghani/QuizForge-AI` (repository ID `1307099196`) with
+`run_live=true` can access the key or make a paid request. Reruns cannot do either.
 
 Reports include synthetic quiz output, generation time, provider token usage,
 reserved and settled amounts, the isolated remaining allowance, and whether the

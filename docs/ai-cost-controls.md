@@ -30,12 +30,18 @@ provider failure as free.
 
 ## Reviewed pricing and conservative reservation
 
-Checked September 21, 2026: GPT-5.6 Luna standard rates per million tokens are
-USD0.20 input, USD0.25 cache-write input, and USD1.20 output. Above 272,000 input
-tokens the applicable maxima are USD0.50 cache-write input and USD1.80 output.
-The documented context window is 1,050,000 tokens. Sources:
-[model](https://developers.openai.com/api/docs/models/gpt-5.6-luna),
-[pricing](https://developers.openai.com/api/docs/pricing).
+The September 21, 2026 card expired on October 21, 2026. The December 18 review
+confirmed the same standard rates for [GPT-5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna)
+and its 1,050,000-token context window. The table gives USD per million tokens.
+
+| Input tokens per request | Input | 30-minute cache write | Output |
+| --- | ---: | ---: | ---: |
+| [Up to 272,000](https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true) | 0.20 | 0.25 | 1.20 |
+| [Above 272,000](https://developers.openai.com/api/docs/pricing?context-length=long&latest-pricing-expanded=true) | 0.40 | 0.50 | 1.80 |
+
+The card covers only the [default 30-minute prompt cache](https://developers.openai.com/api/docs/guides/prompt-caching).
+The gateway rejects caller-selected retention and leaves the provider default
+in effect. A 12-hour cache write is outside this budget calculation.
 
 The gateway forces standard processing (`service_tier: default`), uses the global
 OpenAI endpoint, permits text only, and rejects tools, prior conversations and
@@ -51,11 +57,12 @@ tokens, which the output cap also covers:
 This conservative first version may stop with roughly USD0.54 remaining; it
 never starts a call on the assumption that its output will be shorter. Long
 context/cache-write coverage and conservative settlement may also overcount
-the provider invoice. The rate card expires on **October 21, 2026 (UTC)**. Before
-activation or renewal, recheck the exact model, prices, context limit and tier,
-then update/test the versioned card and policy together. Published prices can
-change before expiry: this is a bounded application control under the reviewed
-prices, not a guarantee about an external invoice. Taxes, other keys/projects,
+the provider invoice. The card `gpt-5.6-luna-standard-2026-12-18` expires on
+**January 17, 2027 (UTC)** after 30 days. It does not renew automatically.
+Before activation or renewal, recheck the model, prices, context limit, default
+cache retention and tier, then update and test the versioned card and policy
+together. Prices may change before expiry, so the application cannot guarantee
+the amount of the external invoice. Taxes, other keys/projects,
 AWS and any existing provider usage are outside this ledger. Use a dedicated
 production provider project/key, and reconcile its usage before enabling it.
 
