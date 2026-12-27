@@ -245,8 +245,9 @@ test('trusted workflow_run entry point binds the event to a default-branch check
   const previousFetch = global.fetch
   const data = fixture()
   data.setBase(checkedOutSha)
+  let read = data.read
   global.fetch = async url => {
-    const value = await data.read(String(url))
+    const value = await read(String(url))
     if (value?.__httpStatus) return {ok:false,status:value.__httpStatus,headers:new Headers(value.headers ?? {}),
       json:async () => ({message:value.message}),clone() { return this }}
     return {ok:true,status:200,headers:new Headers(),json:async () => value}
@@ -260,6 +261,19 @@ test('trusted workflow_run entry point binds the event to a default-branch check
     assert.equal(JSON.stringify(result).includes(testToken),false)
     assert.equal(reportOutcome(result,false,assert.fail),0)
     assert.equal(reportOutcome({...result,manualChecks:['owner_bypass_check']},true,assert.fail),1)
+    read = autoMergeRead(undefined,null,data)
+    const ownerCheck = await runVerifierWithEnvironment(env,testToken)
+    assert.deepEqual(ownerCheck.manualChecks,['owner_auto_merge_check'])
+    assert.equal(reportOutcome(ownerCheck,false,assert.fail),1)
+    const warnings = []
+    assert.equal(reportOutcome(ownerCheck,true,line => warnings.push(line)),0)
+    assert.match(warnings.join(' '),/auto[ -]?merge/i)
+    read = autoMergeRead('private text',null,data)
+    const invalidFlag = await runVerifierWithEnvironment(env,testToken)
+    assert.equal(invalidFlag.reason,'auto_merge_evidence_invalid')
+    assert.equal(reportOutcome(invalidFlag,true,assert.fail),1)
+    assert.ok(!JSON.stringify(invalidFlag).includes('private text'))
+    read = data.read
     data.setFiles([modified('AGENTS.md')])
     const manual = await runVerifierWithEnvironment(env,testToken)
     assert.equal(manual.status,'MANUAL_REVIEW_REQUIRED')
@@ -474,6 +488,55 @@ test('a hidden bypass list never counts as an empty list, even for a documentati
   assert.equal(report.status,'MANUAL_REVIEW_REQUIRED')
   assert.deepEqual(report.manualChecks,['owner_bypass_check'])
   assert.equal(report.mergeAuthorized,false)
+})
+
+function autoMergeRead(repositoryFlag,prSetting,data = fixture()) {
+  return async url => {
+    const value = await data.read(url)
+    if (url === repoRoot) {
+      if (repositoryFlag === undefined) delete value.allow_auto_merge
+      else value.allow_auto_merge = repositoryFlag
+    }
+    if (url === repoRoot + '/pulls/' + prNumber && prSetting !== undefined) value.auto_merge = prSetting
+    return value
+  }
+}
+
+test('only advisory routing can flag a hidden repository setting on an explicitly inactive PR', async () => {
+  const read = autoMergeRead(undefined,null)
+  for (const inspect of [inspectWithRead,inspectWorkflowWithRead]) {
+    for (const evidence of [read,autoMergeRead(false,{merge_method:'merge'})]) {
+      const result = await inspect(evidence)
+      assert.equal(result.status,'UNVERIFIED')
+      assert.equal(result.mergeAuthorized,false)
+    }
+  }
+  assert.equal((await disposition(autoMergeRead(false,null))).status,'OBSERVATION_ONLY')
+  const report = await disposition(read)
+  assert.equal(report.status,'MANUAL_REVIEW_REQUIRED')
+  assert.equal(report.mergeAuthorized,false)
+  assert.deepEqual(report.manualChecks,['owner_auto_merge_check'])
+  let reads = 0
+  const changed = await disposition(async url => {
+    const value = await read(url)
+    if (url === repoRoot && ++reads === 2) value.allow_auto_merge = false
+    return value
+  })
+  assert.equal(changed.status,'UNVERIFIED')
+  assert.equal(changed.reason,'state_changed_during_inspection')
+  assert.equal(changed.mergeAuthorized,false)
+})
+
+test('invalid auto-merge evidence yields a fixed diagnostic without exposing payloads', async () => {
+  const active = {merge_method:'squash'}
+  for (const [flag,setting] of [[true,null],[null,null],['private text',null],
+    [undefined,undefined],[undefined,false],[undefined,active],[false,active]]) {
+    const result = await disposition(autoMergeRead(flag,setting))
+    assert.equal(result.status,'UNVERIFIED')
+    assert.equal(result.mergeAuthorized,false)
+    assert.equal(result.reason,'auto_merge_evidence_invalid')
+    assert.ok(!JSON.stringify(result).includes('private text'))
+  }
 })
 
 test('review text is flagged even without issue comments', async () => {

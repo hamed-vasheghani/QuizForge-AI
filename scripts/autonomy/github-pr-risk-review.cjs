@@ -433,7 +433,13 @@ function validComment(comment) {
     Number.isFinite(Date.parse(comment.updated_at))
 }
 
-async function snapshot(prNumber, read, expectedRequiredRunId, disposition = false) {
+async function snapshot(prNumber, read, expectedRequiredRunId, { disposition = false, recheck = false } = {}) {
+  // Only the first reporting pass exposes a fixed diagnostic. A failed recheck
+  // still indicates drift, and strict callers keep their original denial.
+  function invalid(reason) {
+    if (disposition && !recheck) throw new GitHubReadError(reason)
+    return null
+  }
   const manual = disposition ? new Set() : null
   const [repo,pr,main,ruleset,rulesets,effectiveRules,classicProtection] = await Promise.all([
     read(API),read(API + '/pulls/' + prNumber),read(API + '/branches/' + TARGET),
@@ -443,7 +449,15 @@ async function snapshot(prNumber, read, expectedRequiredRunId, disposition = fal
     read(API + '/branches/' + TARGET + '/protection'),
   ])
   if (repo?.id !== REPOSITORY_ID || repo.owner?.id !== OWNER_ID || repo.full_name !== REPOSITORY ||
-      repo.default_branch !== TARGET || repo.allow_auto_merge !== false) return null
+      repo.default_branch !== TARGET) return invalid('repository_evidence_invalid')
+  // A hidden setting is never proof that auto-merge is disabled. Only report
+  // it for owner inspection if GitHub explicitly reports no pending merge.
+  const prSettingVisible = pr && Object.hasOwn(pr,'auto_merge')
+  if (prSettingVisible && pr.auto_merge !== null) return invalid('auto_merge_evidence_invalid')
+  if (!Object.hasOwn(repo,'allow_auto_merge')) {
+    if (!manual || !prSettingVisible) return invalid('auto_merge_evidence_invalid')
+    manual.add('owner_auto_merge_check')
+  } else if (repo.allow_auto_merge !== false) return invalid('auto_merge_evidence_invalid')
   const baseSha = main?.commit?.sha
   const headSha = pr?.head?.sha
   if (main?.protected !== true || !SHA.test(baseSha ?? '') || !SHA.test(headSha ?? '') ||
@@ -451,11 +465,14 @@ async function snapshot(prNumber, read, expectedRequiredRunId, disposition = fal
       pr.mergeable !== true || pr.mergeable_state !== 'clean' ||
       pr.base?.ref !== TARGET || pr.base?.repo?.id !== REPOSITORY_ID || pr.base?.sha !== baseSha ||
       pr.head?.repo?.id !== REPOSITORY_ID || !Number.isSafeInteger(pr.changed_files) ||
-      pr.changed_files < 1 || pr.changed_files > MAX_FILES || !Number.isSafeInteger(pr.user?.id)) return null
+      pr.changed_files < 1 || pr.changed_files > MAX_FILES || !Number.isSafeInteger(pr.user?.id)) {
+    return invalid('pull_request_evidence_invalid')
+  }
   const rules = checkProtectedRules(ruleset,manual)
+  if (!rules || !checkRulesetInventory(rulesets)) return invalid('ruleset_evidence_invalid')
   const effectiveRulesSha256 = checkEffectiveRules(effectiveRules,ruleset)
-  if (!rules || !checkRulesetInventory(rulesets) || !effectiveRulesSha256 ||
-      classicProtection?.__httpStatus !== 404) return null
+  if (!effectiveRulesSha256) return invalid('effective_rules_evidence_invalid')
+  if (classicProtection?.__httpStatus !== 404) return invalid('classic_protection_evidence_invalid')
   const [filesRaw,reviews,comments,discussion,checkRuns,workflowBase,workflowHead,codeRows] = await Promise.all([
     readAllArray('/pulls/' + prNumber + '/files',read,{expectedCount:pr.changed_files}),
     readAllArray('/pulls/' + prNumber + '/reviews',read),
@@ -465,35 +482,46 @@ async function snapshot(prNumber, read, expectedRequiredRunId, disposition = fal
     readWorkflowInventory(baseSha,read),readWorkflowInventory(headSha,read,!disposition),
     readTrustedCode(baseSha,headSha,read),
   ])
-  if (!filesRaw || !reviews || !comments || !discussion || !checkRuns || !workflowBase || !workflowHead || !codeRows) return null
+  if (!workflowBase || !workflowHead) return invalid('workflow_inventory_invalid')
+  if (!codeRows) return invalid('verifier_inventory_invalid')
   const fileSet = validatedFileList(filesRaw,pr.changed_files)
-  if (!fileSet || !reconcileProtected(fileSet.files,workflowHead,codeRows,manual)) return null
+  if (!fileSet) return invalid('diff_evidence_invalid')
+  if (!reconcileProtected(fileSet.files,workflowHead,codeRows,manual)) return invalid('protected_diff_inconsistent')
   const reviewEvidence = verifyReviews(reviews,pr,headSha,rules.requiredApprovals,manual)
-  if (!reviewEvidence) return null
+  if (!reviewEvidence) return invalid('review_evidence_invalid')
   // REST does not prove resolution. Preserve every discussion for independent
   // thread review, even if its author is a bot. Never mark it resolved here.
-  if (pr.comments !== discussion.length || pr.review_comments !== comments.length) return null
+  if (!comments || !discussion || pr.comments !== discussion.length || pr.review_comments !== comments.length) {
+    return invalid('discussion_evidence_invalid')
+  }
   if (comments.length || discussion.length) {
-    if (!manual || !comments.every(validComment) || !discussion.every(validComment)) return null
+    if (!manual || !comments.every(validComment) || !discussion.every(validComment)) {
+      return invalid('discussion_evidence_invalid')
+    }
     manual.add('discussion')
   }
 
+  if (!checkRuns) return invalid('required_check_evidence_invalid')
   const checks = []
   for (const required of rules.requiredChecks) {
-    if (typeof required?.context !== 'string' || !Number.isSafeInteger(required.integration_id)) return null
+    if (typeof required?.context !== 'string' || !Number.isSafeInteger(required.integration_id)) {
+      return invalid('required_check_evidence_invalid')
+    }
     const named = checkRuns.filter(check => check.name === required.context)
     const matching = named.filter(check => check.app?.id === required.integration_id)
     if (named.length !== 1 || matching.length !== 1 || matching[0].head_sha !== headSha ||
         !Number.isSafeInteger(matching[0].id) || matching[0].id < 1 ||
         !Number.isSafeInteger(matching[0].app?.id) || !SHA.test(matching[0].head_sha ?? '') ||
-        matching[0].status !== 'completed' || matching[0].conclusion !== 'success') return null
+        matching[0].status !== 'completed' || matching[0].conclusion !== 'success') {
+      return invalid('required_check_evidence_invalid')
+    }
     checks.push({name:required.context,appId:required.integration_id,checkRunId:matching[0].id})
   }
   const gate = checks.find(check => check.name === REQUIRED_GATE)
-  if (!gate || gate.appId !== ACTIONS_APP_ID) return null
+  if (!gate || gate.appId !== ACTIONS_APP_ID) return invalid('required_check_evidence_invalid')
   const gateRunId = Number((checkRuns.find(check => check.id === gate.checkRunId)?.details_url ?? '').match(
     /^https:\/\/github\.com\/hamed-vasheghani\/QuizForge-AI\/actions\/runs\/([1-9][0-9]*)\/job\/[1-9][0-9]*$/)?.[1])
-  if (!Number.isSafeInteger(gateRunId)) return null
+  if (!Number.isSafeInteger(gateRunId)) return invalid('required_check_evidence_invalid')
   const [run,associatedPrs] = await Promise.all([
     read(API + '/actions/runs/' + gateRunId),
     // GitHub's Actions run representation can omit pull_requests even for a
@@ -519,7 +547,9 @@ async function snapshot(prNumber, read, expectedRequiredRunId, disposition = fal
       run.path !== '.github/workflows/ci.yml' || run.event !== 'pull_request' ||
       run.head_sha !== headSha || run.status !== 'completed' || run.conclusion !== 'success' ||
       run.repository?.id !== REPOSITORY_ID || run.head_repository?.id !== REPOSITORY_ID || !associatedByCommit || !runAssociationAgrees ||
-      (expectedRequiredRunId !== undefined && gateRunId !== expectedRequiredRunId)) return null
+      (expectedRequiredRunId !== undefined && gateRunId !== expectedRequiredRunId)) {
+    return invalid('required_run_evidence_invalid')
+  }
   const risk = classifyRisk(fileSet.files)
   if (manual && risk.risk === 'high_risk') manual.add('protected_change')
   return {
@@ -591,9 +621,9 @@ async function inspectRun(options,disposition) {
       pr.base?.repo?.id === REPOSITORY_ID && Number.isSafeInteger(pr.number) && pr.number > 0)
     if (candidates.length !== 1) return blocked('trigger_pr_association_ambiguous')
     const prNumber = candidates[0].number
-    const first = await snapshot(prNumber,read,options.workflowRunId,disposition)
+    const first = await snapshot(prNumber,read,options.workflowRunId,{disposition})
     if (!first) return blocked('evidence_missing_stale_or_untrusted')
-    const second = await snapshot(prNumber,read,options.workflowRunId,disposition)
+    const second = await snapshot(prNumber,read,options.workflowRunId,{disposition,recheck:true})
     const finalTriggerRun = await read(API + '/actions/runs/' + options.workflowRunId)
     if (!second || JSON.stringify(first) !== JSON.stringify(second) ||
         JSON.stringify(triggerRun) !== JSON.stringify(finalTriggerRun)) {
