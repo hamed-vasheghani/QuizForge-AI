@@ -1,0 +1,26 @@
+name: QuizForge production merge signal
+
+on:
+  push:
+    branches:
+      - application/production
+
+permissions: {}
+
+jobs:
+  signal:
+    # The bridge on main separately verifies the merged PR through the GitHub API.
+    if: >-
+      github.repository == 'hamed-vasheghani/QuizForge-AI' &&
+      github.event.repository.id == 1307099196 &&
+      github.ref == 'refs/heads/application/production' &&
+      github.ref_protected == true &&
+      github.event.after == github.sha &&
+      toJSON(github.event.forced) == 'false' &&
+      toJSON(github.event.deleted) == 'false' &&
+      toJSON(github.event.created) == 'false' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: 'true'
