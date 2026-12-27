@@ -61,7 +61,7 @@ class ControllerTests(unittest.TestCase):
             "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "hamed-vasheghani/QuizForge-AI",
             "GITHUB_REPOSITORY_ID": "1307099196", "GITHUB_ACTOR_ID": "148009407",
             "GITHUB_ACTOR": "hamed-vasheghani", "GITHUB_TRIGGERING_ACTOR": "hamed-vasheghani",
-            "FRONTEND_GRADING_CONFIRMATION": "deploy-function-grading",
+            "FRONTEND_GRADING_CONFIRMATION": "deploy-period-grading",
             "LIGHTSAIL_ADMIN_IPV4_CIDR": "192.0.2.9/32",
         }, clear=True))
         self.sdk = stack.enter_context(patch.object(hotfix, "boto3"))
@@ -92,6 +92,7 @@ class ControllerTests(unittest.TestCase):
         for name, bad in (("GITHUB_EVENT_NAME","pull_request"), ("GITHUB_RUN_ATTEMPT","2"),
                           ("GITHUB_REF","refs/heads/untrusted"), ("GITHUB_REPOSITORY_ID","123"),
                           ("GITHUB_ACTOR","guest"), ("GITHUB_ACTOR_ID","123"), ("GITHUB_TRIGGERING_ACTOR","guest"),
+                          ("FRONTEND_GRADING_CONFIRMATION","deploy-function-grading"),
                           ("FRONTEND_GRADING_CONFIRMATION","")):
             with self.subTest(name=name), patch.dict(os.environ, {name:bad}):
                 self.assertEqual(hotfix.main(), 1)
@@ -306,7 +307,8 @@ class FrontendSwapTests(unittest.TestCase):
         self.auth = self.root / "assets/auth-123.js"
         self.auth.write_text('["Sign in or create an account.", "Sign in with email", "Already registered? Sign in"]')
         self.grading = self.root / "assets/grading-123.js"
-        self.grading.write_text("const form = /^([a-z]{4,}?)(s|ing|ion)$/; const alias = 'protection of the body'")
+        self.previous_grader = "const form = /^([a-z]{4,}?)(s|ing|ion)$/; const alias = 'protection of the body'"
+        self.grading.write_text(self.previous_grader + r"; const period = /[a-zA-Z]{3}\.$/")
         self.package()
 
     def package(self):
@@ -436,6 +438,18 @@ class FrontendSwapTests(unittest.TestCase):
     def test_obsolete_auth_build_rejected_before_swap(self):
         self.auth.write_text("Continue to your existing account\nNew here? Start with a fresh account")
         self.package()
+        self.apply("success", 1)
+        self.assertEqual(self.live.stat().st_ino, self.original)
+        self.assertFalse((self.root / "restarted").exists())
+
+    def test_previous_function_grader_rejected_in_rehearsal_and_before_swap(self):
+        self.grading.with_suffix(".js.map").write_text(self.grading.read_text())
+        self.grading.write_text(self.previous_grader)
+        self.package()
+        rehearsal = subprocess.run([sys.executable, "-I", "-c", hotfix.ASSET_CHECK, str(self.root)],
+                                   capture_output=True, timeout=5)
+        self.assertNotEqual(rehearsal.returncode, 0)
+        self.assertIn(b"period-grading code missing", rehearsal.stderr)
         self.apply("success", 1)
         self.assertEqual(self.live.stat().st_ino, self.original)
         self.assertFalse((self.root / "restarted").exists())

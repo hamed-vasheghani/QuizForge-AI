@@ -13,6 +13,7 @@ const workflowPath = path.join(repositoryRoot, '.github/workflows/ci.yml')
 const classifierPath = path.join(repositoryRoot, 'scripts/ci/classify-changed-files.sh')
 const mergeGroupValidatorPath = path.join(repositoryRoot, 'scripts/ci/validate-merge-group-commits.sh')
 const requiredGateName = 'Required PR gate'
+const periodFixCandidate = 'cd1407b3809bcd2062194853e6b96f04a2525105'
 
 test('every tracked workflow matches the independently reviewed inventory', () => {
   const { TRUSTED_WORKFLOW_BLOBS } = require('../autonomy/github-pr-risk-review.cjs')
@@ -41,7 +42,7 @@ for (const [workflow, job, confirmation] of [
   ['lightsail-app-stage', 'stage'],
   ['lightsail-backup-timer-activation', 'activate'],
   ['lightsail-database-migrations', 'migrate'],
-  ['lightsail-frontend-hotfix', 'deploy', 'deploy-function-grading'],
+  ['lightsail-frontend-hotfix', 'deploy', 'deploy-period-grading'],
   ['lightsail-manual-control', 'control'],
   ['lightsail-mixed-quiz', 'operate'],
   ['lightsail-openai-key-rotation', 'rotate', 'rotate-production-openai-key'],
@@ -89,10 +90,11 @@ for (const [workflow, job, confirmation] of [
       assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
       const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
       assert.ok(beforeAws.length < section.length)
-      assert.match(beforeAws, /^          ref: d1cce212d68843cce800df18ee7a3efe14e9af64$/m)
+      assert.deepEqual(beforeAws.match(/^          ref: .+$/gm), ['          ref: ' + periodFixCandidate])
+      assert.ok(beforeAws.includes('test "$(git -C reviewed-app rev-parse HEAD)" = "' + periodFixCandidate + '"'))
       assert.match(beforeAws, /from scripts\.production\.lightsail\.mixed_quiz import reviewed_request; reviewed_request\(\)/)
       const modes = ['inspect', 'apply', 'rollback'].map(mode =>
-        `(inputs.mode == '${mode}' && inputs.confirmation == '${mode}-targeted-practice')`)
+        `(inputs.mode == '${mode}' && inputs.confirmation == '${mode}-concept-periods')`)
       expected.push('(' + modes.join(' || ') + ')')
     }
     if (confirmation) {
@@ -113,7 +115,7 @@ for (const [workflow, job, confirmation] of [
         assert.doesNotMatch(source, /PRODUCTION_OPENAI_API_KEY/)
         const beforeAws = section.split('uses: aws-actions/configure-aws-credentials')[0]
         assert.ok(beforeAws.length < section.length)
-        const candidate = '783391c4bf1d463967aff581fc9f3af91160f335'
+        const candidate = periodFixCandidate
         for (const jobSource of [header, beforeAws]) {
           assert.deepEqual(jobSource.match(/^          ref: .+$/gm), ['          ref: ' + candidate])
           assert.match(jobSource, /^          sparse-checkout: frontend\n          path: application-candidate\n          persist-credentials: false$/m)
