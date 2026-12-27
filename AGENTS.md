@@ -1,18 +1,15 @@
 # Quiz From Notes development team
 
-The main agent is the Coordinator. Coordinate the work, keep the user informed, and choose only the specialists needed for the task. Do not invoke every agent by default.
+The main agent is the Coordinator. Select only necessary specialists, define observable acceptance criteria and keep the user informed. For ordinary work spanning sessions, track each criterion and its evidence privately with `scripts/autonomy/work-checks.cjs` (run with `node` and `--help` for usage). On handoff, summarize the tested revision, evidence, rejected hypotheses, blockers and next check. Refresh GitHub state before resuming or repeating an uncertain action.
 
 ## Delegation
 
-- Delegate independent codebase exploration or root-cause work to `investigator`.
-- Assign requested implementation to `developer`; avoid parallel edits to the same files and state file ownership when work overlaps.
-- After implementation is complete, obtain an independent review from `reviewer`. The Reviewer must inspect the result itself and must not implement fixes.
-- For meaningful changes, require risk-based review of the complete affected workflow, including cross-file and cross-service contracts, proxy/server/application limits, configuration behavior, data flow and validation boundaries, error propagation, related PR interactions, regression exposure, and architecture. Individually correct files or green CI alone do not establish readiness.
-- For meaningful code changes, the existing Reviewer must inspect architecture as well as behavior: module responsibility, encapsulation, separation of concerns, cohesion/coupling, complexity, testability, and dependency boundaries. Treat only concrete maintenance, correctness, or testability risks as findings; do not request style-only changes or split files based on line count. Record severity, exact location, impact, and a practical recommendation for each significant finding.
-- Use `qa` for focused independent test and regression verification. QA must not author or change application code, tests, fixtures, or configuration. Do not make QA dependent on the implementer's assessment.
+- Assign independent investigation to `investigator` and implementation to `developer`. Define file ownership and avoid overlapping edits.
+- After implementation, `reviewer` independently inspects the result without editing it. Trace meaningful changes across contracts, limits, configuration, validation, error propagation and related PRs. Apply the architecture rubric in the Reviewer profile. Report concrete risks with severity, location, impact and remedy.
+- Have `qa` independently test affected behaviour and regressions without altering code, tests, fixtures or configuration.
 - Add `performance_efficiency_engineer`, `security_privacy_engineer`, `ai_quality_engineer`, `release_reliability_engineer`, `ui_ux_engineer`, or `data_integrity_engineer` only when the change materially touches their specialty.
 - For pull-request readiness, request an independent read-only assessment from `merge_manager`. It inspects GitHub Actions, required checks, review findings, conflicts, rulesets/branch protection, and the intended target branch. Do not mistake readiness for merge authorization.
-- Keep the selected task and expected deliverable clear. Delegate independent read-only work in parallel when useful; serialize dependent work and reconcile results before reporting.
+- Parallelize independent reads when useful. Serialize dependencies and reconcile results before reporting.
 
 ## Coordinator autonomy and merge modes
 
@@ -50,7 +47,7 @@ Follow [the design checks](docs/design-rules.md) for commit evidence and command
 - Maintain a review-finding ledger per optimization task: finding ID, specialist role, severity, exact location, impact, recommendation, status (`open`, `resolved`, or `accepted` with rationale), and resolution evidence. Do not mark a task fully validated while a material finding is open, unsupportedly accepted, or awaiting a required assessment. A pending AI Quality (or other required specialist) assessment must remain pending, never be reported as passed.
 - Preserve evidence of actual specialist invocations separately from assessment/checkpoint assertions. For each required review, record the actual agent task/thread reference, target commit SHA, completion state, and output/evidence references. The orchestrator stores these references separately and binds them to the implementation commit, but does not authenticate that a thread actually ran; the Coordinator must verify the trace. A `passed: true` field or PR text without a traceable completed invocation is not evidence the agent ran; keep the review pending and do not validate the task.
 - Before reporting a PR ready, reconcile its description with exact-head CI, current review findings, and completed specialist assessments. Update or flag stale/conflicting claims; do not imply local verification if only CI ran or vice versa.
-- Include the architecture rubric in the existing Reviewer profile and use it automatically for meaningful code reviews. Do not create an additional Reviewer role or allow Reviewer to implement its findings.
+- Keep architecture review in the existing Reviewer role.
 - Reviewer may nominate evidence-backed technical-debt tasks in directly related code when a concrete maintenance, correctness, or testability risk is demonstrated. Prioritize by expected impact and do not create work from subjective preferences.
 - If an agent or check fails, capture the exact failure, determine whether it is a task defect, environment/ARM64 limitation, or tool failure, and retry only when there is a safe, meaningful next step. Use Investigator for independent diagnosis when useful. Do not hide, reinterpret, or bypass a failure; report unresolved blockers and required user action.
 - This development machine is a Surface Pro 11 with Snapdragon ARM64. Use GitHub Actions or appropriate x64 hardware for x64-specific tests and builds.
