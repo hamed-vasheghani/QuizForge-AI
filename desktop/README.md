@@ -1,9 +1,9 @@
 # Windows desktop foundation — internal preview
 
-This is the first slice of roadmap Phase 16 / Release E. It wraps the existing
-HTTPS study interface in a restricted Electron window, using the existing account,
-deck, FSRS and analytics contracts. It does not create a second backend or copy
-provider secrets into a client. Production deployment is unaffected.
+The Windows preview wraps the hosted study interface in a restricted Electron
+window. It reuses account, deck, FSRS and analytics contracts without copying
+cloud secrets or deploying another backend. [Local AI](#local-ai-on-windows)
+requires a compatible build. Offline study uses a separate bundled reader.
 
 ## Run and build
 
@@ -25,11 +25,11 @@ refuses a pre-existing installation and checks per-user registration/removal.
 It makes only signed-out page loads; no credentials or model calls are used.
 Its seven-day artifact is an **unsigned internal preview**,
 not a public release. Packaging never publishes a GitHub release or update feed.
-The signed-out hosted-login check opens the real site, clicks Sign in, verifies
-S256 PKCE and the expected sandboxed Cognito username/password form, then clears
-its temporary browser session. It never enters credentials, exchanges tokens or
-calls generation. This check depends on public site/Cognito availability and does
-not establish authenticated account acceptance.
+The signed-out check opens the email form, returns to sign-in options and
+intercepts the Google redirect before navigation. It verifies S256 PKCE, opens
+the sandboxed Cognito form without provider selection and clears the temporary
+session. It needs both sites online. It never enters credentials, exchanges
+tokens or calls generation. Authenticated acceptance remains separate.
 
 No administrator installation is required. The app is separately versioned.
 
@@ -38,37 +38,34 @@ No administrator installation is required. The app is separately versioned.
 - Reuse the deployed React interface at `https://quizfromnotes.com`.
 - Permit only that exact origin and reviewed paths on its exact public Cognito
   hosted-login origin; reject other navigation, redirects, popups and webviews.
-- Preserve the existing in-window authorization-code/PKCE redirect. The explicit native sign-in acceptance test uses a separate reviewed desktop client and private callback.
-- Enable Electron sandbox, context isolation and web security. Disable Node in
-  every renderer context. No preload or renderer IPC bridge. Only the explicit native test can open its internally generated sign-in URL in the system browser.
-- Use an in-memory browser partition. Tokens retain the web app's in-memory
-  handling; closing the app discards the session. No persistent token cache yet.
-- Deny permission requests and downloads. PDF upload uses the existing browser
-  file picker. Browser push is not claimed to work in Electron; use web reminders
-  until a supported desktop notification path is verified.
-- A connection failure offers Retry/Offline study/Close without logging URLs, codes or tokens.
-- Existing server AI quotas and entitlements remain authoritative. No local model
-  runtime, paid service, new AWS resource or automatic update is enabled.
+- Keep the hosted PKCE redirect restricted. Packaged Windows builds support
+  native system-browser sign-in and a separate test session with a private callback.
+- Keep sandboxing, context isolation and web security enabled. Disable Node in
+  renderers. Only the trusted top-level app frame receives the packaged Windows
+  preload's fixed commands. Validate senders and requests in the main process.
+- Keep browser partitions and session tokens in memory. Deny browser permission
+  requests and downloads. Use the PDF picker and supported native reminders.
+- A connection failure offers Retry/Offline study/Close without logging URLs,
+  codes or tokens. Cloud quotas and entitlements remain server-authoritative.
+- Preview builds authorize no spending, AWS provisioning or automatic updates.
 
 ## Acceptance before expanding distribution
 
 1. On Windows, manually verify installation on a normal user machine, signup and existing-account
    login, MFA, password recovery, logout, PDF selection, deck browsing and due-card
    review. Automated sandbox checks are not authentication acceptance.
-2. Verify Cognito's supported native-app/system-browser authorization approach
-   before public distribution; replace the embedded preview login with an audited
-   PKCE system-browser flow if required. Do not loosen navigation to make it work.
+2. Audit the native Cognito system-browser PKCE flow before distribution.
+   Replace embedded login where required without relaxing navigation rules.
 3. Add signed installers and authenticated, versioned automatic updates with a
    tested rollback path. Obtain owner approval for signing costs/credentials.
 4. Preview 0.1.6 supports opt-in offline deck browsing and answer-reveal practice.
    Due-card ratings persist locally and sync explicitly after reconnecting. Editing
    and generation require online functionality; do not claim full offline parity.
-5. Add local inference behind an explicit provider boundary, hardware/model checks,
-   and measured quality/latency tests. Keep cloud secrets server-side.
+5. Verify the local provider boundary, hardware, model integrity, quality and
+   latency on real devices before expanding distribution. Keep cloud secrets server-side.
 
-Do not mark Phase 16 complete or advertise an offline/local-AI desktop product
-based on this foundation. Web releases still change the hosted UI independently
-of the shell; the bundled offline reader is versioned with the installer.
+Do not mark Phase 16 complete or advertise a public offline/Local AI release.
+Web releases update the hosted UI independently of the installer and offline reader.
 
 Security references: [Electron security](https://www.electronjs.org/docs/latest/tutorial/security),
 [process sandboxing](https://www.electronjs.org/docs/latest/tutorial/sandbox),
@@ -246,12 +243,25 @@ and click a rating, and verify that rating survived another restart. Unit tests
 cover concurrent clicks, interrupted writes, replacement protection, account
 changes, retry identity and v1 upgrade isolation. Purchase gating remains deferred.
 
-## Local-model storage (not yet connected to UI)
+## Local AI on Windows
 
-`local-model-store.cjs` is a main-process-only component for a future explicit
-model-download action. It is not imported by the current app and performs no
-automatic download. Its pinned Qwen3 4B Q4_K_M entry is an **experimental evaluation
-candidate**, not a selected default or a promise of local-generation availability.
+The standard preview omits the inference engine. The separate internal Local AI
+package bundles a Windows x64 CPU runtime. After signing in with an enrolled
+account, use **Local AI** to check status, download, cancel or remove the model.
+Download and removal require native confirmation. The pinned model is Qwen3 4B
+Q4_K_M. Hardware eligibility and verified model and runtime files are all required.
+
+When ready, Local AI can be selected automatically until the user chooses a
+provider. It supports five multiple-choice questions, including targeted practice.
+If local generation becomes unavailable, switching to Cloud AI requires an explicit
+choice. Local inference still uses the hosted app, authenticated source pages
+and online PDF processing. The offline reader cannot generate quizzes.
+
+### Model storage
+
+`src/local-model-store.cjs` keeps model paths and settings in the main process.
+Use an app-owned directory and return generic UI errors. The free-space check
+requires the model size plus 512 MiB. Check RAM and hardware eligibility separately.
 
 Downloads stream to a unique temporary file, require the exact reviewed byte count
 and SHA-256, and become usable only after completion. The final publish never
@@ -260,27 +270,17 @@ trusting its filename; a damaged file requires explicit removal before retry.
 Cancellation and ordinary failures remove this attempt's temporary file. A hard
 process crash can leave an unused `.part` file; these never count as ready models.
 
-Requests send no study content or account credentials. Only HTTPS redirects on
-`huggingface.co` and the observed `us.aws.cdn.hf.co` download host are accepted,
-with at most five redirects and a 20-minute deadline. A changed CDN host fails
-closed until reviewed. Model bytes are public and are not encrypted. Study copies
-remain under their existing separate encrypted storage policy.
+Model downloads send no study content or account credentials. HTTPS redirects
+must stay on `huggingface.co` or subdomains of `huggingface.co` or `hf.co`.
+The store rejects other hosts and limits downloads to five redirects and
+20 minutes. Model bytes are public and unencrypted. Study copies remain encrypted.
 
-The caller must provide an app-owned directory, map failures to generic UI copy,
-obtain explicit download/removal intent, and keep paths/model configuration out of
-renderer control. The disk check reserves model size plus 512 MiB; it is not a RAM
-or GPU compatibility guarantee. Native parsing/runtime execution, lifecycle,
-hardware checks, UI and purchase entitlements are separate unfinished steps.
+### Runtime boundary
 
-### Experimental local runtime boundary
-
-`src/local-runtime.cjs` is an internal, main-process-only component, not connected
-to the renderer or enabled in the preview. It verifies every file in the pinned
-Windows x64 CPU runtime bundle and the stored model before starting inference.
-The bundle manifest was derived from the checksum-verified official llama.cpp
-b11317 archive; no binary is committed or automatically installed. Preserve the
-archive's OpenMP license when packaging; full distribution/license review is
-still required before shipping a bundled engine.
+`src/local-runtime.cjs` verifies the stored model and pinned llama.cpp b11317
+bundle before inference. Preserve all license notices, including OpenMP.
+[Distribution review](../docs/local-ai-distribution-review.md) covers the
+internal package and remaining public release requirements.
 
 A session owns one CPU process, a random loopback port, a fresh API key and model
 alias. Only fixed HTTP paths are used, with bounded requests/responses and no
@@ -293,12 +293,9 @@ validate generated quiz semantics/shape before saving and sanitize errors before
 presenting them to a renderer. No general HTTP client or process handle belongs
 in an IPC contract.
 
-This is not isolation from malicious software running as the same OS user;
-verification also assumes app-owned parent directories remain trusted. Model
-files should not be removed while a session is using them. Abrupt termination
-of the parent is not yet covered by a Windows job-object lifetime policy; that
-and packaging, UI integration, broader model quality and real-device memory
-acceptance remain prerequisites for enabling this feature. The integration CI
-checks the actual Windows engine for authenticated output, denied unauthenticated
-access, a fresh key per session, concurrent-request rejection and child cleanup
-on both success and cancellation.
+The Windows watchdog in `src/windows-process-guard.cjs` checks child identity
+before cleanup on abrupt parent exit. Guard failure aborts inference. This
+assumes trusted app directories and cannot protect against malware running
+as the same user. Keep the model in place during inference. Windows integration
+tests cover authenticated output, unauthenticated denial, fresh session keys,
+concurrency rejection and cleanup on success and cancellation.

@@ -15,7 +15,7 @@
     "pack:local-ai-preview-dir": "electron-builder --config build/local-ai-preview.cjs --dir --win --x64 --publish never"
   },
   "devDependencies": {
-    "electron": "44.5.0",
+    "electron": "44.13.3",
     "electron-builder": "26.15.3"
   },
   "build": {
@@ -50,6 +50,9 @@
   "overrides": {
     "app-builder-lib": {
       "@electron/get": "5.1.0"
-    }
+    },
+    "minimatch@9 || 10": "11.0.28",
+    "semver@7": "7.8.6",
+    "tar@7": "8.2.2"
   }
 }

@@ -1,10 +1,10 @@
 # QuizForge AI
 
-[![CI](https://github.com/HamedGithubforwork/QuizForge-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/HamedGithubforwork/QuizForge-AI/actions/workflows/ci.yml)
+[![CI](https://github.com/hamed-vasheghani/QuizForge-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/hamed-vasheghani/QuizForge-AI/actions/workflows/ci.yml)
 
 **QuizForge AI is a deployed full-stack study platform that turns PDF notes into source-grounded practice quizzes, tracks performance over time, and generates targeted practice from a learner's weak areas.**
 
-[Live Demo](https://quiz-forge-ai-nine.vercel.app) · [Backend API](https://quizforge-ai-api.onrender.com) · [API Health](https://quizforge-ai-api.onrender.com/api/health)
+[Production](https://quizfromnotes.com) · [Backend API](https://api.quizfromnotes.com) · [API health](https://api.quizfromnotes.com/api/health) · [Windows preview](desktop/README.md)
 
 > The production application supports the full learner workflow: sign in → upload PDF → process text → generate quiz → answer → score → save → history/analytics → weak-area practice.
 
@@ -31,12 +31,12 @@ QuizForge AI started as a PDF-to-quiz application and grew into a production-ori
 
 ## Product flow
 
-1. **Authenticate** with Supabase email/password authentication.
+1. **Sign in** through AWS Cognito.
 2. **Upload a PDF** and extract selectable text with PyMuPDF, using Tesseract OCR only for sparse raster/image pages when needed.
 3. **Configure a quiz** with 5, 10, or 15 questions, difficulty, and question type.
-4. **Generate** a source-grounded quiz through FastAPI and OpenAI.
+4. **Generate** a source-grounded quiz through FastAPI and OpenAI or use Local AI on a compatible Windows preview.
 5. **Answer and review** multiple-choice, true/false, and short-answer questions with explanations and source-page references.
-6. **Save results** to Supabase PostgreSQL.
+6. **Save results** through the API to PostgreSQL.
 7. **Analyze progress** using quiz history, score trends, mastery tracking, weak question types, and weak source pages.
 8. **Practice weak areas** with a new targeted quiz focused on recent mistakes without repeating the original missed questions.
 
@@ -52,7 +52,7 @@ QuizForge AI started as a PDF-to-quiz application and grew into a production-ori
 
 ![QuizForge answer review with explanations](docs/screenshots/generated-quiz.png)
 
-> The live demo contains the current history/mastery analytics and targeted weak-area practice UI. Older screenshots of those views were intentionally removed so the portfolio does not show stale production screens.
+> The website contains the current history/mastery analytics and targeted weak-area practice UI. Older screenshots of those views were intentionally removed so the portfolio does not show stale production screens.
 
 ---
 
@@ -107,7 +107,7 @@ QuizForge AI started as a PDF-to-quiz application and grew into a production-ori
 - Sign out
 - Forgot password
 - Password recovery/reset
-- Supabase bearer-session authentication for protected backend requests
+- Cognito access tokens for protected backend requests
 - Automatic session refresh/retry for expired frontend API requests
 
 ---
@@ -119,14 +119,13 @@ QuizForge AI started as a PDF-to-quiz application and grew into a production-ori
 | Frontend | React, TypeScript, Vite, HTML/CSS |
 | Backend | Python, FastAPI, Pydantic, HTTPX |
 | PDF processing | PyMuPDF + Tesseract OCR |
-| AI | OpenAI API with structured responses |
-| Database | PostgreSQL via Supabase |
-| Authentication | Supabase Auth |
-| Caching / rate limiting / coordination | Redis |
-| Frontend deployment | Vercel |
-| Backend deployment | Render + Docker |
+| AI | OpenAI structured responses, optional Qwen on Windows |
+| Database | PostgreSQL |
+| Authentication | AWS Cognito |
+| Caching / rate limiting / coordination | Redis-compatible service |
+| Hosting / TLS | AWS Lightsail + Caddy |
 | Testing | pytest, Node test runner + coverage, StrykerJS, Playwright, axe |
-| CI / DevOps | GitHub Actions, Docker, Docker Compose, Supabase CLI |
+| CI / DevOps | GitHub Actions, Docker, Docker Compose, Supabase CLI for local tests |
 
 ---
 
@@ -134,49 +133,39 @@ QuizForge AI started as a PDF-to-quiz application and grew into a production-ori
 
 ```mermaid
 flowchart TD
-    USER[User / Browser]
-    FE[React + TypeScript<br/>Vercel]
-    API[FastAPI<br/>Auth • PDF orchestration • validation<br/>Render]
-
-    AUTH[Supabase Auth]
-    DB[(PostgreSQL<br/>Quiz History + RLS)]
-    PDF[PyMuPDF + Tesseract<br/>PDF Extraction / OCR]
-    REDIS[(Redis<br/>Cache • Rate Limits • Locks • Metrics)]
-    AI[OpenAI API<br/>Quiz Generation + Answer Review]
-
-    USER --> FE
-    FE --> AUTH
-    FE --> DB
-    FE --> API
-
-    API --> AUTH
-    API --> PDF
-    API --> REDIS
-    API --> AI
-    API --> FE
+    U["Browser or Windows app"] --> I["AWS Cognito"]
+    U --> C["Caddy on Lightsail"]
+    C --> F["React frontend"]
+    C --> A["FastAPI"]
+    A --> P["PostgreSQL"]
+    A --> R["Redis-compatible cache"]
+    A --> D["PyMuPDF and Tesseract"]
+    A --> O["OpenAI"]
+    U -->|Windows preview only| Q["Local Qwen"]
 ```
 
 ### Responsibility boundaries
 
-- **React on Vercel** owns the interface, deterministic client-side grading, quiz session state, saved-history views, analytics, and weak-area selection.
-- **Supabase Auth** owns user sessions. FastAPI verifies bearer sessions server-side before protected PDF/AI work.
-- **Supabase PostgreSQL** stores quiz history. The browser uses the Supabase client under Row Level Security so users are restricted to their own rows.
-- **FastAPI on Render** owns protected PDF orchestration, server-side secrets, request validation, provider calls, generated-quiz validation, rate-limit enforcement, and cache/processed-document coordination.
+- **React** owns the interface, deterministic client-side grading, quiz session state, saved-history views, analytics and weak-area selection.
+- **Cognito** authenticates users. FastAPI verifies access tokens and enforces account ownership before granting access to protected data.
+- **PostgreSQL** stores quiz history behind the API.
+- **FastAPI** owns PDF processing, server secrets, request validation, cloud provider calls, quiz validation, rate limits and cache coordination.
 - **PyMuPDF** extracts selectable text and page boundaries. Sparse pages containing raster images can fall back to **Tesseract OCR**; normal text pages avoid OCR cost.
 - **Redis** provides document/quiz/source caches, per-user rate limits, generation single-flight locking, and operational metrics. Correctness paths degrade safely when Redis is unavailable according to the backend fallback design.
 - **OpenAI** generates structured quiz data and performs conservative semantic review for selected borderline short answers. Provider output is not trusted merely because it parses.
+- **Windows Local AI** uses a restricted desktop bridge for supported quizzes and targeted practice. Authentication and document processing still require online services.
 
 ### Main request paths
 
 | Flow | Path |
 | --- | --- |
-| Sign in | Browser → Supabase Auth |
+| Sign in | Client → Cognito |
 | Upload/process PDF | Browser → FastAPI → PyMuPDF / optional Tesseract OCR → Redis |
-| Generate quiz | Browser → FastAPI → Redis / OpenAI |
-| Verify protected request | FastAPI → Supabase Auth |
-| Save/load history | Browser → Supabase PostgreSQL under RLS |
+| Generate quiz | Cloud client → FastAPI → Redis / OpenAI |
+| Verify protected request | FastAPI → Cognito token verification |
+| Save/load history | Client → FastAPI → account-scoped PostgreSQL history |
 | View cited source | Browser → FastAPI → user-scoped processed source cache |
-| Weak-area practice | Browser analytics → FastAPI → new grounded quiz |
+| Weak-area practice | Analytics → Cloud AI or supported desktop Local AI → new grounded quiz |
 
 ---
 
@@ -191,7 +180,7 @@ Quiz generation can involve PDF extraction and an external AI request, so QuizFo
 - **Rate limits** — quiz generation and semantic answer review use separate per-user policies.
 - **Metrics** — Redis stores aggregate counters and bounded timing samples used by the authenticated admin metrics endpoint.
 
-Default document and quiz cache TTLs are:
+The local example sets these document and quiz cache lifetimes.
 
 ```text
 Document cache: 86400 seconds (24 hours)
@@ -214,8 +203,8 @@ QuizForge treats authentication, AI output, uploaded documents, external provide
 
 | Area | Implementation |
 | --- | --- |
-| Authentication | Protected FastAPI routes require a Supabase bearer token. Invalid/expired sessions return `401`; authentication-provider failures fail closed with a generic `503`. |
-| Data isolation | Quiz history uses Supabase RLS and user-scoped policies. Browser-facing table privileges are restricted to the operations the app requires. |
+| Authentication | Protected FastAPI routes require a Cognito access token in production. Invalid or expired sessions return `401`. Verification outages fail closed with a generic `503`. |
+| Data isolation | The API scopes history to the authenticated account. Legacy Supabase tests also check row-level security and restricted browser privileges. |
 | Secret handling | OpenAI and other server-only credentials remain in backend environment variables. Example environment files contain placeholders only. |
 | CORS / browser boundary | Backend CORS uses an explicit environment-controlled allowlist and restricted methods/headers. |
 | Security headers | Production responses are checked for anti-sniffing, referrer, framing, permissions, and transport-security headers. |
@@ -228,7 +217,7 @@ QuizForge treats authentication, AI output, uploaded documents, external provide
 
 ### Failure behavior
 
-- **Supabase Auth unavailable** → protected requests fail closed with a generic `503`.
+- **Token verification service unavailable** → protected requests fail closed with a generic `503`.
 - **Redis rate-limit backend unavailable** → rate limiting falls back to in-memory enforcement.
 - **Redis cache unavailable** → cache work degrades safely rather than returning fabricated hits.
 - **OCR runtime unavailable** → scanned-PDF processing fails with a generic `503`; recognized text is not logged.
@@ -239,10 +228,10 @@ QuizForge treats authentication, AI output, uploaded documents, external provide
 
 ### Production privacy hardening
 
-Render starts the canonical FastAPI application from the backend Docker image with:
+The backend Docker image starts FastAPI with the following command.
 
 ```bash
-uvicorn main:app --host 0.0.0.0 --port $PORT --no-access-log
+uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
 ```
 
 The `--no-access-log` flag disables Uvicorn's default IP-bearing access log while QuizForge's own structured request middleware retains privacy-conscious operational fields. The Docker image also packages Tesseract and English language data so scanned-PDF OCR has the same runtime in CI and production.
@@ -262,8 +251,8 @@ QuizForge uses several verification layers. Workflows are **path-sensitive**: a 
 | Real local stack | **Local stack integration** | Browser + local Supabase + FastAPI + Redis, authenticated backend boundary, RLS isolation, migrations, and document cache behavior |
 | Database | **Database migrations** | Rebuilds local Supabase from zero and verifies schema/security reproducibility |
 | Dependencies | **Security checks** | `pip-audit` and npm dependency audits on dependency changes plus scheduled/manual runs |
-| Production public boundary | **Deployment smoke** | Read-only deployed Vercel/Render wiring, health, headers, CORS, and unauthenticated admin protection |
-| Production authenticated boundary | **Authenticated deployment canary** | Deployed Vercel login + real Supabase browser session + protected Render token/CORS acceptance without PDF upload, OpenAI use, or quiz-history writes |
+| Legacy public boundary | **Deployment smoke** | Read-only deployed Vercel/Render wiring, health, headers, CORS, and unauthenticated admin protection |
+| Legacy authenticated boundary | **Authenticated deployment canary** | Deployed Vercel login + real Supabase browser session + protected Render token/CORS acceptance without PDF upload, OpenAI use, or quiz-history writes |
 
 ### Backend tests
 
@@ -329,39 +318,13 @@ The standard browser suite currently includes:
 
 Standard Playwright tests mock external services at the browser network layer so CI stays deterministic and does not spend OpenAI credits.
 
-A separate integration Playwright configuration runs against local Supabase, FastAPI, and Redis for real cross-service verification. The deployed canary uses its own Playwright configuration and dedicated production canary credentials.
+A separate integration Playwright configuration runs against local Supabase, FastAPI, and Redis for real cross-service verification. The legacy canary uses separate Playwright configuration and dedicated credentials.
 
-### Post-merge production verification
+### Deployment verification
 
-Normal production verification is chained automatically after a successful merge to `main`:
+Verify the approved Lightsail release and its actual checks on [protected main](https://github.com/hamed-vasheghani/QuizForge-AI/blob/main/README.md#current-architecture). Application CI alone cannot prove what is deployed.
 
-```text
-Pull request checks
-      ↓
-merge to main
-      ↓
-CI on main
-      ↓
-60-second deployment settle window
-      ↓
-Deployment smoke
-      ↓
-Authenticated deployment canary
-```
-
-`.github/workflows/deployment-smoke.yml` can also run daily or be dispatched manually. Its **read-only** checks deliberately avoid authentication, database writes, PDF uploads, Redis mutations, and OpenAI calls. It verifies:
-
-- Vercel frontend reachability and deployed JS bundle wiring
-- Render backend health/root contracts
-- production security response headers
-- unauthenticated denial of `/api/admin/metrics`
-- production frontend-origin CORS preflight
-
-When `Deployment smoke` is started automatically by a successful `CI` run on `main`, it waits 60 seconds for Vercel/Render deployments to settle. A successful automatic smoke run then triggers `.github/workflows/authenticated-canary.yml`.
-
-The authenticated canary signs in through the deployed frontend, obtains a real Supabase browser session, and calls a protected FastAPI endpoint from the production frontend origin. It deliberately requests a nonexistent valid document SHA and expects the protected expired/unavailable-document response. This verifies Vercel → Supabase Auth → Render authentication and CORS without uploading a PDF, calling OpenAI, writing history, or mutating application data.
-
-Scheduled or manually dispatched smoke runs do **not** automatically launch the authenticated canary; the canary itself remains manually dispatchable for ad-hoc verification.
+The legacy `deployment-smoke.yml` checks Vercel assets, Render health, security headers, unauthenticated admin denial and CORS without signing in, uploading PDFs, writing data or calling OpenAI. Its historical automatic path waited 60 seconds after successful main CI, then triggered `authenticated-canary.yml` on success. Scheduled or manual smoke runs skipped that trigger. The canary used a dedicated Supabase session and an unavailable document to exercise protected requests without generating quizzes or changing history. These workflows do not verify Lightsail.
 
 ### Run the main checks locally
 
@@ -407,14 +370,14 @@ See `.github/workflows/` and `e2e/README.md` for the complete CI and integration
 - Python 3.11.16 (repository runtime baseline)
 - Node.js 22+
 - Redis, or Docker Desktop
-- Supabase project
+- Supabase project for the legacy local configuration
 - OpenAI API key
 - Tesseract OCR with English language data **only if running the backend manually and testing scanned PDFs**; the Docker image installs it automatically
 
 ### Option 1 — Docker Compose
 
 ```bash
-git clone https://github.com/HamedGithubforwork/QuizForge-AI.git
+git clone --branch application/production https://github.com/hamed-vasheghani/QuizForge-AI.git
 cd QuizForge-AI
 ```
 
@@ -425,7 +388,7 @@ backend/.env.example  → backend/.env
 frontend/.env.example → frontend/.env.local
 ```
 
-Fill in your Supabase/OpenAI values, then start the stack:
+Use development-only Supabase and OpenAI settings for this local stack.
 
 ```bash
 docker compose up --build
@@ -491,7 +454,7 @@ npm run dev
 
 ## Environment variables
 
-Use the committed `.env.example` files as the source of truth. Backend configuration currently includes:
+The committed `.env.example` files describe local development. Keep these legacy settings separate from production. The backend example includes the following values.
 
 ```env
 OPENAI_API_KEY=your_openai_api_key
@@ -529,22 +492,9 @@ Never commit real secret values.
 
 ## Production deployment
 
-QuizForge uses a split cloud architecture:
+AWS Lightsail serves the React frontend and FastAPI behind Caddy TLS. Production uses Cognito, PostgreSQL and Redis-compatible caching. Supabase remains available for bounded, non-persistent proof of ownership when linking pre-migration accounts. Keep production secrets outside the repository.
 
-- **Frontend — Vercel:** https://quiz-forge-ai-nine.vercel.app
-- **Backend — Render:** https://quizforge-ai-api.onrender.com
-- **Database/Auth — Supabase:** PostgreSQL, Auth, and RLS
-- **Cache/Rate limiting — Redis:** production Redis-compatible service
-
-Render builds the committed backend Docker image so the deployed service includes the same Python runtime, application code, Tesseract binary, and English OCR data verified in CI. The canonical backend command remains:
-
-```bash
-uvicorn main:app --host 0.0.0.0 --port $PORT --no-access-log
-```
-
-Render is configured to deploy after checks pass. Production secrets remain external to the repository. After successful `main` CI, GitHub Actions waits for deployments to settle, runs the read-only production smoke check, and then runs the authenticated deployment canary when that automatic smoke succeeds.
-
-> The free Render web service can cold-start after inactivity, so the first backend request may take longer than subsequent requests.
+[Release promotion on main](https://github.com/hamed-vasheghani/QuizForge-AI/blob/main/.github/workflows/lightsail-release-promote.yml) requires separate authorization. Merging application code does not authorize deployment.
 
 ---
 
@@ -553,9 +503,8 @@ Render is configured to deploy after checks pass. Production secrets remain exte
 - OCR currently targets English text on raster/image-based PDF pages. Low-quality scans, non-English scans, or pages composed only of vector graphics may remain unreadable.
 - Password-protected PDFs remain unsupported.
 - Large text PDFs are supported through a bounded 100,000-character generation context, so one quiz may sample only part of a document whose extracted text exceeds that budget.
-- AI generation requires an external provider request on cache miss/bypass.
+- Cloud generation requires an external provider request on cache miss or bypass. Local generation has [separate readiness and mode limits](desktop/README.md#local-ai-on-windows).
 - Processed-document/cache data is intentionally temporary and can expire, requiring the PDF to be processed again.
-- The free backend tier may cold-start after inactivity.
 
 ---
 
@@ -564,15 +513,16 @@ Render is configured to deploy after checks pass. Production secrets remain exte
 ```text
 QuizForge-AI/
 ├── backend/              FastAPI API, PDF/OCR processing, Redis integration, tests
+├── desktop/              Windows Electron shell, offline reader and Local AI
 ├── frontend/             React + TypeScript app, unit/coverage + Stryker mutation tests
 ├── e2e/                  Playwright mocked E2E, local-stack integration, deployed canary
 ├── docs/screenshots/     README product screenshots
-├── scripts/              Read-only production smoke tooling
+├── scripts/              CI, verification and operations tooling
 ├── supabase/migrations/  Database/RLS migrations
 ├── supabase/tests/       Schema/security reproducibility checks
 ├── .github/workflows/    CI, integration, mutation, migration, security, smoke/canary workflows
 ├── docker-compose.yml    Local full-stack development
-└── render.yaml           Render production configuration
+└── render.yaml           Legacy Render configuration
 ```
 
 ---
@@ -582,4 +532,4 @@ QuizForge-AI/
 **Hamed Vasheghani Farahani**  
 Computer Science student at Concordia University.
 
-GitHub: https://github.com/HamedGithubforwork
+GitHub: https://github.com/hamed-vasheghani
